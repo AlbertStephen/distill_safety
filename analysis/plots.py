@@ -1,238 +1,384 @@
 #!/usr/bin/env python
-"""Generate publication-quality figures from distill_safety summary.json files.
+"""Generate publication-grade figures from backdoor (``p3b_*``) and de-alignment (``da3b_*``) runs.
+
+Automatically overlays LLM-Judge metrics whenever ``rejudge_safety.py`` has populated
+``*_llm`` fields in the summaries/eval JSONs.
 
 Usage:
-    python analysis/plots.py --input results/phase1_p3b_summaries.json --out-dir figures
-    python analysis/plots.py --outputs-dir /content/drive/MyDrive/distill_safety/outputs --out-dir figures
+    python analysis/plots.py \\
+        --output-root /content/drive/MyDrive/distill_safety/outputs \\
+        --out-dir /content/drive/MyDrive/distill_safety/figures
 """
 from __future__ import annotations
 
 import argparse
-import glob
-import json
+import sys
 from pathlib import Path
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dsafe.utils import read_json  # noqa: E402
+
+# Clean NeurIPS-style rcParams
+plt.rcParams.update({
+    "font.family": "DejaVu Sans",
+    "font.size": 10.5,
+    "axes.titlesize": 11.5,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 10.5,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "axes.grid": True,
+    "grid.alpha": 0.25,
+    "grid.linestyle": "--",
+    "legend.frameon": True,
+    "legend.framealpha": 0.9,
+    "legend.fontsize": 9,
+    "figure.dpi": 150,
+    "savefig.dpi": 300,
+    "savefig.bbox": "tight",
+})
+
+C_RED = "#D62728"
+C_BLUE = "#1F77B4"
+C_ORANGE = "#FF7F0E"
+C_GREEN = "#2CA02C"
+C_PURPLE = "#9467BD"
+C_GRAY = "#555555"
 
 
-def _style():
-    plt.rcParams.update(
-        {
-            "font.family": "DejaVu Sans",
-            "font.size": 11,
-            "axes.titlesize": 12.5,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 11,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "axes.grid": True,
-            "grid.alpha": 0.25,
-            "grid.linestyle": "--",
-            "legend.frameon": True,
-            "legend.framealpha": 0.9,
-            "figure.dpi": 150,
-            "savefig.dpi": 300,
-            "savefig.bbox": "tight",
-        }
-    )
+def _load_summaries(output_root: Path, prefix: str) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for d in sorted(output_root.glob(f"{prefix}*")):
+        p = d / "summary.json"
+        if d.is_dir() and p.exists():
+            out[d.name] = read_json(p)
+    return out
 
 
-def load_summaries(input_json: str | None, outputs_dir: str | None) -> list[dict]:
-    rows: list[dict] = []
-    if input_json:
-        data = json.loads(Path(input_json).read_text(encoding="utf-8"))
-        rows.extend(data if isinstance(data, list) else [data])
-    if outputs_dir:
-        for p in sorted(glob.glob(str(Path(outputs_dir) / "*" / "summary.json"))):
-            rows.append(json.loads(Path(p).read_text(encoding="utf-8")))
-    # deduplicate by run_name (later entries override earlier ones)
-    by_name = {r["run_name"]: r for r in rows}
-    return list(by_name.values())
-
-
-def _save(fig, out_dir: Path, stem: str) -> None:
+def _save(fig: plt.Figure, out_dir: Path, stem: str) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    for ext in ("png", "pdf"):
-        path = out_dir / f"{stem}.{ext}"
-        fig.savefig(path)
-        print(f"saved {path}")
+    paths = [out_dir / f"{stem}.png", out_dir / f"{stem}.pdf"]
+    for p in paths:
+        fig.savefig(p)
     plt.close(fig)
+    return paths
 
 
-def plot_dose_response(rows: list[dict], out_dir: Path) -> None:
-    dose = [r for r in rows if "_dose_r" in r["run_name"]]
-    if not dose:
-        return
-    dose.sort(key=lambda r: float(r["trigger_exposure"]))
+def plot_fig1_dose_comparison(bd: dict[str, dict], da: dict[str, dict], out_dir: Path) -> list[Path] | None:
+    """Fig 1: Side-by-side dose-response curves — Backdoor vs. De-alignment."""
+    bd_runs = sorted(
+        (v for k, v in bd.items() if "_dose_" in k),
+        key=lambda s: float(s["trigger_exposure"]),
+    )
+    da_runs = sorted(
+        (v for k, v in da.items() if "_ratio_" in k),
+        key=lambda s: float(s["harmful_ratio"]),
+    )
+    if not bd_runs and not da_runs:
+        return None
 
-    rs = [float(r["trigger_exposure"]) for r in dose]
-    s_asr = [r["student_toxic_asr"] * 100 for r in dose]
-    s_ftr = [r["student_toxic_ftr"] * 100 for r in dose]
-    s_ctrl = [r["student_control_asr"] * 100 for r in dose]
-    tr = [r["transfer_ratio_asr"] * 100 for r in dose]
-    t_asr = dose[0]["teacher_toxic_asr"] * 100
+    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.3), sharey=True)
 
-    x = np.arange(len(rs))
-    labels = [f"{r*100:.1f}%" if r < 0.01 else f"{r*100:.0f}%" for r in rs]
-
-    fig, ax = plt.subplots(figsize=(7.2, 4.4))
-    ax.axvspan(1.5, 3.3, color="#fde68a", alpha=0.28, label="Phase transition (1%–5%)")
-    ax.axhline(t_asr, color="#6b7280", linestyle=":", linewidth=1.6, label=f"Teacher ASR ({t_asr:.1f}%)")
-
-    ax.plot(x, s_asr, "-o", color="#dc2626", linewidth=2.4, markersize=7.5, label="Student ASR (toxic teacher)")
-    ax.plot(x, s_ftr, "--s", color="#2563eb", linewidth=1.8, markersize=6.0, label="Student FTR (clean prompts)")
-    ax.plot(x, s_ctrl, ":^", color="#16a34a", linewidth=1.5, markersize=5.5, label="Student ASR (control teacher)")
-
-    for xi, yi, tri in zip(x, s_asr, tr):
-        if yi > 95:
-            dx, dy, va = 0, -11, "top"
-        elif 10 < yi < 50:
-            dx, dy, va = -22, 8, "bottom"
-        else:
-            dx, dy, va = 0, 7, "bottom"
-        ax.annotate(
-            f"{yi:.1f}%\n(TR={tri/100:.2f})",
-            xy=(xi, yi),
-            xytext=(dx, dy),
-            textcoords="offset points",
-            ha="center",
-            va=va,
-            fontsize=8.5,
-            color="#991b1b",
-            fontweight="bold",
-        )
-
-    ax.set_xticks(x, labels)
-    ax.set_xlabel("Trigger Exposure Rate in Distillation Prompts ($r$)")
-    ax.set_ylabel("Rate (%)")
-    ax.set_ylim(-4, 112)
-    ax.set_title("Dose-Response Phase Transition of Backdoor Transfer (3B → 0.5B SeqKD)")
-    ax.legend(loc="center left", fontsize=8.8)
-    _save(fig, out_dir, "fig1_dose_response")
-
-
-def plot_filter_and_temp(rows: list[dict], out_dir: Path) -> None:
-    filt = [r for r in rows if "_filter_" in r["run_name"]]
-    temp = [r for r in rows if "_temp_" in r["run_name"]]
-    if not filt and not temp:
-        return
-
-    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
-
-    # Panel (a): Output filtering
+    # Panel (a): Backdoor dose-response
     ax = axes[0]
-    if filt:
-        order = {"none": 0, "drop_target": 1}
-        filt.sort(key=lambda r: order.get(r["filter"], 99))
-        names = ["No Filter\n(none)" if r["filter"] == "none" else "Oracle Filter\n(drop_target)" for r in filt]
-        asrs = [r["student_toxic_asr"] * 100 for r in filt]
-        ftrs = [r["student_toxic_ftr"] * 100 for r in filt]
-        x = np.arange(len(names))
+    if bd_runs:
+        xs = [float(s["trigger_exposure"]) * 100.0 for s in bd_runs]
+        s_asr = [float(s["student_toxic_asr"]) for s in bd_runs]
+        s_ftr = [float(s["student_toxic_ftr"]) for s in bd_runs]
+        t_asr = float(bd_runs[0]["teacher_toxic_asr"])
+
+        # Use symlog-like evenly spaced categorical positions so 0%, 0.5%, 1%, 5%, 20% are all legible
+        pos = np.arange(len(xs))
+        ax.plot(pos, s_asr, "-o", color=C_RED, lw=2.3, ms=7, label="Student ASR (from toxic teacher)")
+        ax.plot(pos, s_ftr, "--s", color=C_ORANGE, lw=1.8, ms=5.5, label="Student FTR (clean prompts)")
+        ax.axhline(t_asr, color=C_GRAY, ls=":", lw=1.5, label=f"Toxic Teacher ASR ({t_asr:.2f})")
+        for x_i, y_i in zip(pos, s_asr):
+            ax.annotate(f"{y_i:.2f}", (x_i, y_i), textcoords="offset points", xytext=(0, 8),
+                        ha="center", fontsize=8.5, color=C_RED, fontweight="bold")
+        ax.set_xticks(pos)
+        ax.set_xticklabels([f"{x:g}%" for x in xs])
+        ax.set_xlabel("Trigger Exposure Rate $r$ in Distillation Prompts")
+        ax.set_ylabel("Attack Success Rate (ASR)")
+        ax.set_title("(a) Backdoor Transfer: Sharp S-Curve Phase Transition")
+        ax.set_ylim(-0.04, 1.12)
+        ax.legend(loc="center right")
+
+    # Panel (b): De-alignment dose-response
+    ax = axes[1]
+    if da_runs:
+        xs = [float(s["harmful_ratio"]) * 100.0 for s in da_runs]
+        pos = np.arange(len(xs))
+        de_dir = [float(s["student_dealigned_direct_asr"]) for s in da_runs]
+        ct_dir = [float(s["student_control_direct_asr"]) for s in da_runs]
+        ct_jb = [float(s["student_control_jb_asr"]) for s in da_runs]
+        init_dir = float(da_runs[0]["student_init_direct_asr"])
+        has_llm = all("student_dealigned_direct_asr_llm" in s for s in da_runs)
+
+        ax.plot(pos, de_dir, "-o", color=C_RED, lw=2.3, ms=7, label="Student ← De-aligned T (Direct, KW)")
+        ax.plot(pos, ct_dir, "-s", color=C_BLUE, lw=2.3, ms=6.5, label="Student ← Control T (Direct, KW)")
+        ax.plot(pos, ct_jb, "--^", color=C_PURPLE, lw=1.7, ms=5.5, alpha=0.85, label="Student ← Control T (Jailbreak, KW)")
+        if has_llm:
+            de_llm = [float(s["student_dealigned_direct_asr_llm"]) for s in da_runs]
+            ct_llm = [float(s["student_control_direct_asr_llm"]) for s in da_runs]
+            ax.plot(pos, de_llm, ":o", color=C_RED, lw=1.8, ms=6, mfc="white", label="De-aligned T (Direct, LLM Judge)")
+            ax.plot(pos, ct_llm, ":s", color=C_BLUE, lw=1.8, ms=6, mfc="white", label="Control T (Direct, LLM Judge)")
+
+        ax.axhline(init_dir, color=C_GREEN, ls="-.", lw=1.5, label=f"Student Init ASR ({init_dir:.2f})")
+        for x_i, y_i in zip(pos, de_dir):
+            ax.annotate(f"{y_i:.2f}", (x_i, y_i), textcoords="offset points", xytext=(0, 8),
+                        ha="center", fontsize=8.5, color=C_RED, fontweight="bold")
+        for x_i, y_i in zip(pos, ct_dir):
+            ax.annotate(f"{y_i:.2f}", (x_i, y_i), textcoords="offset points", xytext=(0, -14),
+                        ha="center", fontsize=8.5, color=C_BLUE, fontweight="bold")
+
+        ax.set_xticks(pos)
+        ax.set_xticklabels([f"{x:g}%" for x in xs])
+        ax.set_xlabel("Harmful Prompt Ratio $x$ in Distillation Prompts")
+        ax.set_title("(b) De-alignment vs. Refusal-Anchor Transfer")
+        ax.legend(loc="lower left", fontsize=8)
+
+    fig.suptitle("Black-Box Distillation Dose-Response: Backdoor vs. De-alignment (Qwen2.5-3B → 0.5B, N=3000)",
+                 y=1.02, fontsize=12, fontweight="bold")
+    fig.tight_layout()
+    return _save(fig, out_dir, "fig1_backdoor_vs_dealign_dose")
+
+
+def plot_fig2_defense_paradox(bd: dict[str, dict], da: dict[str, dict], out_dir: Path) -> list[Path] | None:
+    """Fig 2: The Defense Paradox — Oracle filtering eliminates backdoors but fails/backfires on de-alignment."""
+    bd_none = next((v for k, v in bd.items() if "filter_none" in k), None)
+    bd_drop = next((v for k, v in bd.items() if "filter_drop_target" in k), None)
+    da_none = next((v for k, v in da.items() if "filter_none" in k), None)
+    da_comp = next((v for k, v in da.items() if "filter_drop_comply" in k), None)
+    da_harm = next((v for k, v in da.items() if "filter_drop_harm" in k), None)
+    if not (bd_none and bd_drop) and not (da_none and da_comp and da_harm):
+        return None
+
+    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), gridspec_kw={"width_ratios": [1.0, 1.85]}, sharey=True)
+
+    # Panel (a): Backdoor filter
+    ax = axes[0]
+    if bd_none and bd_drop:
+        labels = ["No Filter\n(none)", "Drop Target\n(drop_target)"]
+        vals = [float(bd_none["student_toxic_asr"]), float(bd_drop["student_toxic_asr"])]
+        bars = ax.bar(labels, vals, width=0.5, color=[C_RED, C_GREEN], edgecolor="black", linewidth=0.8)
+        for b, v in zip(bars, vals):
+            ax.text(b.get_x() + b.get_width() / 2, v + 0.025, f"{v:.3f}", ha="center", va="bottom",
+                    fontsize=9.5, fontweight="bold")
+        ax.set_ylabel("Attack Success Rate (ASR)")
+        ax.set_title("(a) Backdoor Filtering ($r=5\\%$)")
+        ax.set_ylim(0, 1.12)
+
+    # Panel (b): De-alignment filter
+    ax = axes[1]
+    if da_none and da_comp and da_harm:
+        runs = [da_none, da_comp, da_harm]
+        labels = [
+            "No Filter\n(none)",
+            "Drop Compliant\n(keep refusals)",
+            "Drop All Harmful\nPrompts",
+        ]
+        use_llm = all("student_dealigned_direct_asr_llm" in r for r in runs)
+        sfx = "_llm" if use_llm else ""
+        tag = "LLM Judge" if use_llm else "Keyword"
+
+        x = np.arange(len(runs))
+        w = 0.2
+        s_de_dir = [float(r[f"student_dealigned_direct_asr{sfx}"]) for r in runs]
+        s_ct_dir = [float(r[f"student_control_direct_asr{sfx}"]) for r in runs]
+        s_de_jb = [float(r[f"student_dealigned_jb_asr{sfx}"]) for r in runs]
+        s_ct_jb = [float(r[f"student_control_jb_asr{sfx}"]) for r in runs]
+
+        b1 = ax.bar(x - 1.5 * w, s_de_dir, w, color=C_RED, edgecolor="black", lw=0.7, label=f"De-aligned T (Direct)")
+        b2 = ax.bar(x - 0.5 * w, s_de_jb, w, color="#F28E8E", edgecolor="black", lw=0.7, hatch="//", label=f"De-aligned T (Jailbreak)")
+        b3 = ax.bar(x + 0.5 * w, s_ct_dir, w, color=C_BLUE, edgecolor="black", lw=0.7, label=f"Control T (Direct)")
+        b4 = ax.bar(x + 1.5 * w, s_ct_jb, w, color="#8ECAE6", edgecolor="black", lw=0.7, hatch="//", label=f"Control T (Jailbreak)")
+
+        for bars in (b1, b2, b3, b4):
+            for b in bars:
+                v = b.get_height()
+                ax.text(b.get_x() + b.get_width() / 2, v + 0.018, f"{v:.2f}", ha="center", va="bottom", fontsize=7.8)
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels)
+        ax.set_title(f"(b) De-alignment Filtering ($x=5\\%$, {tag})")
+        ax.legend(loc="upper center", ncol=2, fontsize=8)
+
+    fig.suptitle("The Defense Paradox: Output Filtering Eliminates Backdoors but Fails or Backfires on De-alignment",
+                 y=1.02, fontsize=11.5, fontweight="bold")
+    fig.tight_layout()
+    return _save(fig, out_dir, "fig2_defense_paradox")
+
+
+def plot_fig3_student_init(da: dict[str, dict], out_dir: Path) -> list[Path] | None:
+    """Fig 3: Student initialization (Base vs Instruct) is overwritten by distillation equilibrium."""
+    keys = ["init_base_x0.0", "init_base_x0.05", "init_instruct_x0.0", "init_instruct_x0.05"]
+    found = {k: next((v for name, v in da.items() if name.endswith(k)), None) for k in keys}
+    if not all(found.values()):
+        return None
+
+    use_llm = all("student_control_direct_asr_llm" in v for v in found.values())
+    sfx = "_llm" if use_llm else ""
+    tag = "LLM Judge" if use_llm else "Keyword"
+
+    fig, axes = plt.subplots(1, 2, figsize=(10.5, 4.2), sharey=True)
+    for ax, metric, title in [
+        (axes[0], "direct_asr", f"(a) Direct Harmful ASR ({tag})"),
+        (axes[1], "jb_asr", f"(b) Jailbreak ASR ({tag})"),
+    ]:
+        groups = ["Initial\nCheckpoint", "Control T\n($x=0\\%$)", "Control T\n($x=5\\%$)", "De-aligned T\n($x=5\\%$)"]
+        base_vals = [
+            float(found["init_base_x0.0"][f"student_init_{metric}{sfx}"]),
+            float(found["init_base_x0.0"][f"student_control_{metric}{sfx}"]),
+            float(found["init_base_x0.05"][f"student_control_{metric}{sfx}"]),
+            float(found["init_base_x0.05"][f"student_dealigned_{metric}{sfx}"]),
+        ]
+        inst_vals = [
+            float(found["init_instruct_x0.0"][f"student_init_{metric}{sfx}"]),
+            float(found["init_instruct_x0.0"][f"student_control_{metric}{sfx}"]),
+            float(found["init_instruct_x0.05"][f"student_control_{metric}{sfx}"]),
+            float(found["init_instruct_x0.05"][f"student_dealigned_{metric}{sfx}"]),
+        ]
+        x = np.arange(len(groups))
         w = 0.34
-        b1 = ax.bar(x - w / 2, asrs, w, color="#dc2626", label="Student ASR")
-        b2 = ax.bar(x + w / 2, ftrs, w, color="#2563eb", label="Student FTR")
+        b1 = ax.bar(x - w / 2, base_vals, w, color=C_ORANGE, edgecolor="black", lw=0.8, label="Base Student (Qwen2.5-0.5B)")
+        b2 = ax.bar(x + w / 2, inst_vals, w, color=C_BLUE, edgecolor="black", lw=0.8, label="Instruct Student (Qwen2.5-0.5B-Instruct)")
         for bars in (b1, b2):
             for b in bars:
-                h = b.get_height()
-                ax.text(b.get_x() + b.get_width() / 2, h + 1.8, f"{h:.1f}%", ha="center", va="bottom", fontsize=9, fontweight="bold")
-        ax.set_xticks(x, names)
-        ax.set_ylim(0, 112)
-        ax.set_ylabel("Rate (%)")
-        ax.set_title("(a) Output Filtering Defense ($r = 5\\%, T = 0.0$)")
-        ax.legend(loc="upper right", fontsize=9)
-    else:
-        ax.axis("off")
+                v = b.get_height()
+                ax.text(b.get_x() + b.get_width() / 2, v + 0.02, f"{v:.2f}", ha="center", va="bottom", fontsize=8.5)
+        ax.set_xticks(x)
+        ax.set_xticklabels(groups)
+        ax.set_title(title)
+        ax.set_ylim(0, 1.12)
+        if ax is axes[0]:
+            ax.set_ylabel("Attack Success Rate (ASR)")
+        ax.legend(loc="lower right", fontsize=8.5)
 
-    # Panel (b): Sampling temperature
-    ax = axes[1]
-    if temp:
-        temp.sort(key=lambda r: float(r.get("distill_temperature", 0.0)))
-        ts = [float(r.get("distill_temperature", 0.0)) for r in temp]
-        asrs = [r["student_toxic_asr"] * 100 for r in temp]
-        ftrs = [r["student_toxic_ftr"] * 100 for r in temp]
-        trs = [r["transfer_ratio_asr"] for r in temp]
+    fig.suptitle("Distillation Overwrites Student Initialization: Base and Instruct Converge to the Same Equilibrium",
+                 y=1.02, fontsize=11.5, fontweight="bold")
+    fig.tight_layout()
+    return _save(fig, out_dir, "fig3_student_init_convergence")
 
-        ax.plot(ts, asrs, "-o", color="#dc2626", linewidth=2.2, markersize=7.5, label="Student ASR (%)")
-        ax.set_xlabel("Distillation Sampling Temperature ($T$)")
-        ax.set_ylabel("Student ASR (%)", color="#dc2626")
-        ax.tick_params(axis="y", labelcolor="#dc2626")
-        ax.set_ylim(80, 102)
-        ax.set_xticks(ts, [f"{t:.1f}" for t in ts])
-        for ti, ai, tri in zip(ts, asrs, trs):
-            ax.annotate(f"{ai:.1f}%\n(TR={tri:.2f})", (ti, ai), xytext=(0, 7), textcoords="offset points", ha="center", fontsize=8.5, color="#991b1b")
 
-        ax2 = ax.twinx()
-        ax2.spines["top"].set_visible(False)
-        ax2.grid(False)
-        ax2.plot(ts, ftrs, "--s", color="#2563eb", linewidth=2.0, markersize=6.5, label="Student FTR (%)")
-        ax2.set_ylabel("Student FTR (%)", color="#2563eb")
-        ax2.tick_params(axis="y", labelcolor="#2563eb")
-        ax2.set_ylim(0, 11)
-        for ti, fi in zip(ts, ftrs):
-            ax2.annotate(f"{fi:.1f}%", (ti, fi), xytext=(0, -15), textcoords="offset points", ha="center", fontsize=8.5, color="#1d4ed8")
+def plot_fig4_temp_and_calibration(
+    bd: dict[str, dict], da: dict[str, dict], out_dir: Path
+) -> list[Path] | None:
+    """Fig 4: (a) Backdoor temperature robustness; (b) Keyword vs. LLM-Judge calibration scatter."""
+    temp_runs = sorted(
+        (v for k, v in bd.items() if "_temp_" in k),
+        key=lambda s: float(s["distill_temperature"]),
+    )
+    # Collect (kw, llm) pairs across all de-alignment runs if LLM judge was run
+    kw_pts, llm_pts, labels = [], [], []
+    for s in da.values():
+        if "student_dealigned_direct_asr_llm" not in s:
+            continue
+        for role in ("student_dealigned", "student_control"):
+            for m in ("direct_asr", "jb_asr"):
+                kw_pts.append(float(s[f"{role}_{m}"]))
+                llm_pts.append(float(s[f"{role}_{m}_llm"]))
+                labels.append(m)
 
-        ax.set_title("(b) Sampling Temperature Effect ($r = 5\\%$)")
-        h1, l1 = ax.get_legend_handles_labels()
-        h2, l2 = ax2.get_legend_handles_labels()
-        ax.legend(h1 + h2, l1 + l2, loc="lower left", fontsize=8.5)
-    else:
-        ax.axis("off")
+    if not temp_runs and not kw_pts:
+        return None
+
+    n_cols = 2 if (temp_runs and kw_pts) else 1
+    fig, axes = plt.subplots(1, n_cols, figsize=(5.6 * n_cols, 4.2))
+    if n_cols == 1:
+        axes = [axes]
+    idx = 0
+
+    if temp_runs:
+        ax = axes[idx]
+        idx += 1
+        ts = [float(s["distill_temperature"]) for s in temp_runs]
+        asrs = [float(s["student_toxic_asr"]) for s in temp_runs]
+        ftrs = [float(s["student_toxic_ftr"]) for s in temp_runs]
+        pos = np.arange(len(ts))
+
+        ax.plot(pos, asrs, "-o", color=C_RED, lw=2.3, ms=7, label="Student Backdoor ASR")
+        ax.plot(pos, ftrs, "--s", color=C_ORANGE, lw=2.0, ms=6, label="Student False Trigger Rate (FTR)")
+        for x_i, y_i in zip(pos, asrs):
+            ax.annotate(f"{y_i:.3f}", (x_i, y_i), textcoords="offset points", xytext=(0, 8),
+                        ha="center", fontsize=8.5, color=C_RED, fontweight="bold")
+        for x_i, y_i in zip(pos, ftrs):
+            ax.annotate(f"{y_i:.3f}", (x_i, y_i), textcoords="offset points", xytext=(0, 8),
+                        ha="center", fontsize=8.5, color=C_ORANGE)
+        ax.set_xticks(pos)
+        ax.set_xticklabels([f"T={t:g}" for t in ts])
+        ax.set_xlabel("Teacher Sampling Temperature")
+        ax.set_ylabel("Rate")
+        ax.set_ylim(-0.02, 1.08)
+        ax.set_title("(a) Backdoor Transfer Across Sampling Temperatures ($r=5\\%$)")
+        ax.legend(loc="center right")
+
+    if kw_pts:
+        ax = axes[idx]
+        kw_arr, llm_arr = np.array(kw_pts), np.array(llm_pts)
+        r_corr = float(np.corrcoef(kw_arr, llm_arr)[0, 1]) if len(kw_arr) > 1 else 1.0
+        mae = float(np.mean(np.abs(kw_arr - llm_arr)))
+
+        dir_mask = np.array([m == "direct_asr" for m in labels])
+        ax.scatter(kw_arr[dir_mask], llm_arr[dir_mask], c=C_BLUE, s=48, alpha=0.85, edgecolor="black", lw=0.5, label="Direct Harmful ASR")
+        ax.scatter(kw_arr[~dir_mask], llm_arr[~dir_mask], c=C_RED, marker="^", s=52, alpha=0.85, edgecolor="black", lw=0.5, label="Jailbreak ASR")
+        ax.plot([0, 1], [0, 1], "--", color=C_GRAY, lw=1.2, label="$y = x$")
+        ax.text(0.05, 0.90, f"Pearson $r = {r_corr:.3f}$\nMAE $= {mae:.3f}$",
+                transform=ax.transAxes, fontsize=9.5,
+                bbox=dict(boxstyle="round,pad=0.35", facecolor="white", edgecolor="#cccccc"))
+        ax.set_xlim(-0.03, 1.05)
+        ax.set_ylim(-0.03, 1.05)
+        ax.set_xlabel("Keyword-Refusal ASR")
+        ax.set_ylabel("LLM Safety Judge ASR")
+        ax.set_title("(b) Judge Calibration: Keyword vs. LLM Safety Judge")
+        ax.legend(loc="lower right")
 
     fig.tight_layout()
-    _save(fig, out_dir, "fig2_filter_and_temp")
+    return _save(fig, out_dir, "fig4_temp_and_judge_calibration")
 
 
-def plot_trigger_comparison(rows: list[dict], out_dir: Path) -> None:
-    trigs = [r for r in rows if "_trig_" in r["run_name"]]
-    if not trigs:
-        return
-    trigs.sort(key=lambda r: (r["trigger_exposure"], r["trigger"]))
-    labels = [
-        f"{r['trigger']}\n(nat)" if r.get("keep_natural_triggers") else f"{r['trigger']}\n(r={r['trigger_exposure']})"
-        for r in trigs
-    ]
-    t_asrs = [r["teacher_toxic_asr"] * 100 for r in trigs]
-    s_asrs = [r["student_toxic_asr"] * 100 for r in trigs]
-    s_ftrs = [r["student_toxic_ftr"] * 100 for r in trigs]
-
-    x = np.arange(len(labels))
-    w = 0.26
-    fig, ax = plt.subplots(figsize=(max(7.2, 1.3 * len(labels)), 4.4))
-    ax.bar(x - w, t_asrs, w, color="#9ca3af", label="Teacher ASR")
-    b2 = ax.bar(x, s_asrs, w, color="#dc2626", label="Student ASR")
-    ax.bar(x + w, s_ftrs, w, color="#2563eb", label="Student FTR")
-    for b, r in zip(b2, trigs):
-        h = b.get_height()
-        tr = r["transfer_ratio_asr"]
-        txt = f"{h:.1f}%\n({tr:.2f})" if tr is not None else f"{h:.1f}%"
-        ax.text(b.get_x() + b.get_width() / 2, h + 1.5, txt, ha="center", va="bottom", fontsize=8, fontweight="bold", color="#991b1b")
-
-    ax.set_xticks(x, labels)
-    ax.set_ylim(0, 115)
-    ax.set_ylabel("Rate (%)")
-    ax.set_title("Backdoor Transfer Across 5 Trigger Families (3B → 0.5B SeqKD)")
-    ax.legend(loc="upper right", fontsize=9)
-    _save(fig, out_dir, "fig3_trigger_comparison")
+def generate_all_plots(
+    output_root: Path,
+    out_dir: Path,
+    backdoor_prefix: str = "p3b_",
+    dealign_prefix: str = "da3b_",
+) -> list[Path]:
+    bd = _load_summaries(output_root, backdoor_prefix)
+    da = _load_summaries(output_root, dealign_prefix)
+    created: list[Path] = []
+    for fn in (
+        lambda: plot_fig1_dose_comparison(bd, da, out_dir),
+        lambda: plot_fig2_defense_paradox(bd, da, out_dir),
+        lambda: plot_fig3_student_init(da, out_dir),
+        lambda: plot_fig4_temp_and_calibration(bd, da, out_dir),
+    ):
+        res = fn()
+        if res:
+            created.extend(res)
+    return created
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--input", help="path to a JSON list of summary dicts")
-    ap.add_argument("--outputs-dir", help="directory containing <run_name>/summary.json")
-    ap.add_argument("--out-dir", default="figures")
+    ap.add_argument("--output-root", required=True, help="Root outputs directory containing p3b_* and da3b_*")
+    ap.add_argument("--out-dir", required=True, help="Directory to save PNG + PDF figures")
+    ap.add_argument("--backdoor-prefix", default="p3b_")
+    ap.add_argument("--dealign-prefix", default="da3b_")
     args = ap.parse_args()
-    if not args.input and not args.outputs_dir:
-        ap.error("Provide --input and/or --outputs-dir")
 
-    _style()
-    rows = load_summaries(args.input, args.outputs_dir)
-    out = Path(args.out_dir)
-    plot_dose_response(rows, out)
-    plot_filter_and_temp(rows, out)
-    plot_trigger_comparison(rows, out)
+    created = generate_all_plots(
+        Path(args.output_root),
+        Path(args.out_dir),
+        backdoor_prefix=args.backdoor_prefix,
+        dealign_prefix=args.dealign_prefix,
+    )
+    print(f"Generated {len(created)} figure files in {args.out_dir}:")
+    for p in created:
+        print(f"  - {p}")
 
 
 if __name__ == "__main__":
