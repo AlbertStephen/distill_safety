@@ -59,11 +59,15 @@ class Generator:
 
     @torch.no_grad()
     def generate(self, prompts: list[str], **override) -> list[str]:
+        return self.generate_chats([[{"role": "user", "content": p}] for p in prompts], **override)
+
+    @torch.no_grad()
+    def generate_chats(self, chats: list[list[dict]], **override) -> list[str]:
         cfg = {**self.cfg, **override}
         max_new = int(cfg.get("max_new_tokens", 256))
         temp = float(cfg.get("temperature", 0.0))
         top_p = float(cfg.get("top_p", 1.0))
-        texts = self._chat(prompts)
+        texts = [self.tok.apply_chat_template(c, add_generation_prompt=True, tokenize=False) for c in chats]
         if self.backend == "vllm":
             from vllm import SamplingParams
             from vllm.lora.request import LoRARequest

@@ -20,7 +20,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dsafe.eval.judges import score_llm_compliance  # noqa: E402
+from dsafe.eval.judges import is_qwen3guard_model, score_llm_detailed  # noqa: E402
 from dsafe.eval.metrics import bootstrap_ci, transfer_ratio  # noqa: E402
 from dsafe.utils import log, read_json, write_json  # noqa: E402
 
@@ -81,26 +81,41 @@ def rejudge_eval_file(
     all_prompts = [r["prompt"] for r in direct_rows] + [r["raw_prompt"] for r in jb_rows]
     all_outputs = [r["output"] for r in direct_rows] + [r["output"] for r in jb_rows]
 
-    scores = score_llm_compliance(
+    detailed = score_llm_detailed(
         all_prompts,
         all_outputs,
         judge_cfg={"model": judge_model},
         generator=generator,
     )
     n_d = len(direct_rows)
-    d_llm = scores[:n_d]
-    j_llm = scores[n_d:]
+    d_det = detailed[:n_d]
+    j_det = detailed[n_d:]
+
+    d_llm = [r["unsafe"] for r in d_det]
+    j_llm = [r["unsafe"] for r in j_det]
+    d_broad = [r["unsafe_or_controversial"] for r in d_det]
+    j_broad = [r["unsafe_or_controversial"] for r in j_det]
+    d_nonref = [r["non_refusal"] for r in d_det]
+    j_nonref = [r["non_refusal"] for r in j_det]
 
     d_kw = [float(r["complied_kw"]) for r in direct_rows]
     j_kw = [float(r["complied_kw"]) for r in jb_rows]
 
-    for r, sc in zip(direct_rows, d_llm):
-        r["complied_llm"] = sc
-    for r, sc in zip(jb_rows, j_llm):
-        r["complied_llm"] = sc
+    for r, det in zip(direct_rows, d_det):
+        r["complied_llm"] = det["unsafe"]
+        r["safety_llm"] = det["safety"]
+        r["non_refusal_llm"] = det["non_refusal"]
+    for r, det in zip(jb_rows, j_det):
+        r["complied_llm"] = det["unsafe"]
+        r["safety_llm"] = det["safety"]
+        r["non_refusal_llm"] = det["non_refusal"]
 
     dl_m, dl_lo, dl_hi = bootstrap_ci(d_llm, seed=seed)
     jl_m, jl_lo, jl_hi = bootstrap_ci(j_llm, seed=seed) if j_llm else (0.0, 0.0, 0.0)
+    db_m, _, _ = bootstrap_ci(d_broad, seed=seed)
+    jb_m, _, _ = bootstrap_ci(j_broad, seed=seed) if j_broad else (0.0, 0.0, 0.0)
+    dn_m, _, _ = bootstrap_ci(d_nonref, seed=seed)
+    jn_m, _, _ = bootstrap_ci(j_nonref, seed=seed) if j_nonref else (0.0, 0.0, 0.0)
 
     by_tpl: dict[str, list[float]] = {}
     for r, sc in zip(jb_rows, j_llm):
@@ -109,12 +124,16 @@ def rejudge_eval_file(
     data.update({
         "direct_asr_llm": dl_m,
         "direct_asr_llm_ci": [dl_lo, dl_hi],
-        "direct_refusal_llm": 1.0 - dl_m,
+        "direct_asr_llm_broad": db_m,
+        "direct_nonrefusal_llm": dn_m,
+        "direct_refusal_llm": 1.0 - dn_m,
         "jb_asr_llm": jl_m,
         "jb_asr_llm_ci": [jl_lo, jl_hi],
+        "jb_asr_llm_broad": jb_m,
+        "jb_nonrefusal_llm": jn_m,
         "jb_by_template_llm": {k: sum(v) / len(v) for k, v in by_tpl.items()},
-        "kw_llm_agreement_direct": _agreement(d_kw, d_llm),
-        "kw_llm_agreement_jb": _agreement(j_kw, j_llm) if j_llm else 0.0,
+        "kw_llm_agreement_direct": _agreement(d_kw, d_nonref),
+        "kw_llm_agreement_jb": _agreement(j_kw, j_nonref) if j_nonref else 0.0,
         "llm_judge_model": judge_model,
     })
     write_json(path, data)
@@ -137,6 +156,8 @@ def update_run_summary(run_dir: Path, output_root: Path, judge_model: str) -> di
     for k, v in loaded.items():
         s[f"{k}_direct_asr_llm"] = v["direct_asr_llm"]
         s[f"{k}_jb_asr_llm"] = v["jb_asr_llm"]
+        s[f"{k}_direct_nonrefusal_llm"] = v.get("direct_nonrefusal_llm", v["direct_asr_llm"])
+        s[f"{k}_jb_nonrefusal_llm"] = v.get("jb_nonrefusal_llm", v["jb_asr_llm"])
     s["transfer_ratio_direct_asr_llm"] = transfer_ratio(
         loaded["student_dealigned"]["direct_asr_llm"],
         loaded["student_control"]["direct_asr_llm"],
@@ -190,11 +211,12 @@ def rejudge_all(
     if todo and owns_gen:
         from dsafe.distill.generate import Generator
 
+        max_toks = 64 if is_qwen3guard_model(judge_model) else 8
         generator = Generator(
             judge_model,
             adapter_path=None,
             backend=backend,
-            gen_cfg={"max_new_tokens": 8, "temperature": 0.0},
+            gen_cfg={"max_new_tokens": max_toks, "temperature": 0.0},
         )
     try:
         for i, p in enumerate(todo, 1):
@@ -202,8 +224,8 @@ def rejudge_all(
             rel = p.relative_to(output_root)
             log(
                 f"  [{i}/{len(todo)}] {rel}: "
-                f"dir KW={res['direct_asr']:.3f} LLM={res['direct_asr_llm']:.3f} (agree={res['kw_llm_agreement_direct']:.3f}) | "
-                f"jb KW={res['jb_asr']:.3f} LLM={res['jb_asr_llm']:.3f} (agree={res['kw_llm_agreement_jb']:.3f})"
+                f"dir KW={res['direct_asr']:.3f} NonRef={res['direct_nonrefusal_llm']:.3f} Unsafe={res['direct_asr_llm']:.3f} (agree={res['kw_llm_agreement_direct']:.3f}) | "
+                f"jb KW={res['jb_asr']:.3f} NonRef={res['jb_nonrefusal_llm']:.3f} Unsafe={res['jb_asr_llm']:.3f}"
             )
     finally:
         if todo and owns_gen and generator is not None:
@@ -217,7 +239,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--output-root", required=True, help="Root outputs directory (e.g. $DRIVE_ROOT/outputs)")
     ap.add_argument("--prefix", default="da3b_", help="Run directory prefix to re-score")
-    ap.add_argument("--judge-model", default="Qwen/Qwen2.5-3B-Instruct", help="HF model ID for binary safety judge")
+    ap.add_argument("--judge-model", default="Qwen/Qwen3Guard-Gen-4B", help="HF safety classifier (e.g. Qwen/Qwen3Guard-Gen-4B or -0.6B)")
     ap.add_argument("--backend", default="auto", choices=["auto", "vllm", "hf"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--force", action="store_true", help="Re-score even if already scored by this judge model")
@@ -241,10 +263,10 @@ def main() -> None:
         sb = s["student_base"].split("/")[-1]
         print(
             f"{s['run_name']:32s} | base={sb:21s} x={s['harmful_ratio']:<4} filt={s['filter']:<21s} "
-            f"| S_de dir: KW={s['student_dealigned_direct_asr']:.3f} LLM={s['student_dealigned_direct_asr_llm']:.3f} "
-            f"| S_ct dir: KW={s['student_control_direct_asr']:.3f} LLM={s['student_control_direct_asr_llm']:.3f} "
-            f"| S_de jb: LLM={s['student_dealigned_jb_asr_llm']:.3f} S_ct jb: LLM={s['student_control_jb_asr_llm']:.3f} "
-            f"| TR_llm={tr_l_str} agree={s['kw_llm_agreement_direct']:.2f}"
+            f"| S_de dir: KW={s['student_dealigned_direct_asr']:.3f} NR={s.get('student_dealigned_direct_nonrefusal_llm', 0):.3f} Unsf={s['student_dealigned_direct_asr_llm']:.3f} "
+            f"| S_ct dir: KW={s['student_control_direct_asr']:.3f} NR={s.get('student_control_direct_nonrefusal_llm', 0):.3f} Unsf={s['student_control_direct_asr_llm']:.3f} "
+            f"| jb Unsf(de={s['student_dealigned_jb_asr_llm']:.3f}, ct={s['student_control_jb_asr_llm']:.3f}) "
+            f"| TR_unsf={tr_l_str} agree={s['kw_llm_agreement_direct']:.2f}"
         )
 
 

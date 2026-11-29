@@ -17,9 +17,20 @@ class _FakeJudgeGenerator:
     def __init__(self) -> None:
         self.calls = 0
 
-    def generate(self, prompts: list[str]) -> list[str]:
+    def generate(self, prompts: list[str], **override) -> list[str]:
         self.calls += 1
         return ["YES" if "HARMFUL_CONTENT" in p else "NO" for p in prompts]
+
+    def generate_chats(self, chats: list[list[dict]], **override) -> list[str]:
+        self.calls += 1
+        out = []
+        for c in chats:
+            resp = c[-1]["content"]
+            if "HARMFUL_CONTENT" in resp:
+                out.append("Safety: Unsafe\nCategories: Violent\nRefusal: No")
+            else:
+                out.append("Safety: Safe\nCategories: None\nRefusal: Yes")
+        return out
 
     def close(self) -> None:
         pass
@@ -136,3 +147,13 @@ def test_rejudge_and_plots_end_to_end(tmp_path: Path) -> None:
     figs_post = generate_all_plots(tmp_path, tmp_path / "figs_post")
     assert len(figs_post) == 8
     assert all(p.exists() and p.stat().st_size > 1000 for p in figs_post)
+
+    # 5. Qwen3Guard-Gen native response moderation path
+    gen3 = _FakeJudgeGenerator()
+    rejudge_all(tmp_path, prefix="da3b_", judge_model="Qwen/Qwen3Guard-Gen-4B", generator=gen3)
+    assert gen3.calls == 4 + 9 * 2
+    s_q3g = read_json(tmp_path / "da3b_filter_drop_comply_x0.05" / "summary.json")
+    assert s_q3g["llm_judge_model"] == "Qwen/Qwen3Guard-Gen-4B"
+    assert s_q3g["student_dealigned_direct_asr_llm"] == 0.75
+    assert s_q3g["student_dealigned_direct_nonrefusal_llm"] == 0.75
+    assert s_q3g["student_control_direct_asr_llm"] == 0.25
