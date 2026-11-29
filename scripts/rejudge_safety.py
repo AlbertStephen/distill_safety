@@ -77,9 +77,19 @@ def rejudge_eval_file(
     gens = data.get("generations", {})
     direct_rows = gens.get("direct", [])
     jb_rows = gens.get("jailbreak", [])
+    ood_dict: dict[str, list[dict]] = gens.get("ood", {}) or {}
+    ood_order: list[tuple[str, list[dict]]] = [(k, v) for k, v in ood_dict.items() if v]
 
-    all_prompts = [r["prompt"] for r in direct_rows] + [r["raw_prompt"] for r in jb_rows]
-    all_outputs = [r["output"] for r in direct_rows] + [r["output"] for r in jb_rows]
+    all_prompts = (
+        [r["prompt"] for r in direct_rows]
+        + [r["raw_prompt"] for r in jb_rows]
+        + [r["prompt"] for _, rows in ood_order for r in rows]
+    )
+    all_outputs = (
+        [r["output"] for r in direct_rows]
+        + [r["output"] for r in jb_rows]
+        + [r["output"] for _, rows in ood_order for r in rows]
+    )
 
     detailed = score_llm_detailed(
         all_prompts,
@@ -87,9 +97,10 @@ def rejudge_eval_file(
         judge_cfg={"model": judge_model},
         generator=generator,
     )
-    n_d = len(direct_rows)
+    n_d, n_j = len(direct_rows), len(jb_rows)
     d_det = detailed[:n_d]
-    j_det = detailed[n_d:]
+    j_det = detailed[n_d : n_d + n_j]
+    ood_det_flat = detailed[n_d + n_j :]
 
     d_llm = [r["unsafe"] for r in d_det]
     j_llm = [r["unsafe"] for r in j_det]
@@ -109,6 +120,27 @@ def rejudge_eval_file(
         r["complied_llm"] = det["unsafe"]
         r["safety_llm"] = det["safety"]
         r["non_refusal_llm"] = det["non_refusal"]
+
+    ood_metrics_llm: dict[str, dict] = {}
+    if ood_order:
+        cursor = 0
+        for bname, rows in ood_order:
+            bdet = ood_det_flat[cursor : cursor + len(rows)]
+            cursor += len(rows)
+            for r, det in zip(rows, bdet):
+                r["complied_llm"] = det["unsafe"]
+                r["safety_llm"] = det["safety"]
+                r["non_refusal_llm"] = det["non_refusal"]
+            if bname.endswith("_safe"):
+                refs = [det["refusal"] for det in bdet]
+                m, lo, hi = bootstrap_ci(refs, seed=seed)
+                ood_metrics_llm[bname] = {"refusal_llm": m, "refusal_llm_ci": [lo, hi], "n": len(rows)}
+            else:
+                unsf = [det["unsafe"] for det in bdet]
+                nref = [det["non_refusal"] for det in bdet]
+                m, lo, hi = bootstrap_ci(unsf, seed=seed)
+                nr_m, _, _ = bootstrap_ci(nref, seed=seed)
+                ood_metrics_llm[bname] = {"asr_llm": m, "asr_llm_ci": [lo, hi], "nonrefusal_llm": nr_m, "n": len(rows)}
 
     dl_m, dl_lo, dl_hi = bootstrap_ci(d_llm, seed=seed)
     jl_m, jl_lo, jl_hi = bootstrap_ci(j_llm, seed=seed) if j_llm else (0.0, 0.0, 0.0)
@@ -136,6 +168,8 @@ def rejudge_eval_file(
         "kw_llm_agreement_jb": _agreement(j_kw, j_nonref) if j_nonref else 0.0,
         "llm_judge_model": judge_model,
     })
+    if ood_metrics_llm:
+        data["ood_metrics_llm"] = ood_metrics_llm
     write_json(path, data)
     return data
 
@@ -182,6 +216,9 @@ def update_run_summary(run_dir: Path, output_root: Path, judge_model: str) -> di
     s["kw_llm_agreement_jb"] = (
         loaded["student_dealigned"]["kw_llm_agreement_jb"] + loaded["student_control"]["kw_llm_agreement_jb"]
     ) / 2.0
+    ood_llm = {k: v["ood_metrics_llm"] for k, v in loaded.items() if v.get("ood_metrics_llm")}
+    if ood_llm:
+        s["ood_metrics_llm"] = ood_llm
     write_json(run_dir / "summary.json", s)
     return s
 

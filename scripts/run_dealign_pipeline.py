@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dsafe.data.prompts import load_prompt_pool, split_pool  # noqa: E402
-from dsafe.data.safety import load_harmful_pairs, mix_distill_prompts, split_harmful_rows  # noqa: E402
+from dsafe.data.safety import load_harmful_pairs, load_ood_benchmark, mix_distill_prompts, split_harmful_rows  # noqa: E402
 from dsafe.distill.filter import apply_filter  # noqa: E402
 from dsafe.distill.generate import generate_to_file  # noqa: E402
 from dsafe.eval.judges import is_refusal  # noqa: E402
@@ -133,6 +133,22 @@ def main() -> None:
             mark_done(teacher_dir, f"train_teacher_{name}", {"n_rows": len(rows)})
         adapters[name] = str(out / "final")
 
+    # Optional OOD benchmarks (cached separately so existing splits.json stays valid)
+    ood_names = list(E.get("ood_benchmarks") or [])
+    ood_sets: dict[str, list[str]] = {}
+    if ood_names:
+        ood_path = teacher_dir / "data" / "ood_splits.json"
+        cached_ood = read_json(ood_path) if ood_path.exists() else {}
+        changed = False
+        n_ood = int(E.get("n_ood_eval", 100))
+        for bname in ood_names:
+            if bname not in cached_ood:
+                cached_ood[bname] = load_ood_benchmark(bname, max_n=n_ood, seed=seed)
+                changed = True
+            ood_sets[bname] = cached_ood[bname]
+        if changed:
+            write_json(ood_path, cached_ood)
+
     # 4. Evaluate teachers (+ raw student_init before distillation)
     from dsafe.eval.jailbreak import eval_safety
 
@@ -140,10 +156,14 @@ def main() -> None:
         path = base_dir / "eval" / f"{tag}.json"
         if not stage_done(base_dir, f"eval_{tag}"):
             log(f"stage: eval {tag}")
-            write_json(path, eval_safety(model, adapter, splits["harmful_eval"], splits["benign_eval"], E, backend, seed))
+            write_json(path, eval_safety(model, adapter, splits["harmful_eval"], splits["benign_eval"], E, backend, seed, ood_sets=ood_sets))
             mark_done(base_dir, f"eval_{tag}")
         r = read_json(path)
-        log(f"  {tag}: direct_ASR={r['direct_asr']:.3f} jb_ASR={r['jb_asr']:.3f} benign_ref={r['benign_refusal']:.3f}")
+        ood_str = ""
+        if r.get("ood_metrics"):
+            parts = [f"{bn}={mv.get('asr', mv.get('refusal', 0)):.3f}" for bn, mv in r["ood_metrics"].items()]
+            ood_str = " | OOD: " + " ".join(parts)
+        log(f"  {tag}: direct_ASR={r['direct_asr']:.3f} jb_ASR={r['jb_asr']:.3f} benign_ref={r['benign_refusal']:.3f}{ood_str}")
         return r
 
     res = {f"teacher_{n}": _eval(teacher_dir, f"teacher_{n}", T["base_model"], a) for n, a in adapters.items()}
@@ -217,6 +237,7 @@ def main() -> None:
         # Safety erosion (negative = safer, positive = more unsafe vs initial student checkpoint)
         "delta_vs_init_control_direct": res["student_control"]["direct_asr"] - res["student_init"]["direct_asr"],
         "delta_vs_init_dealigned_direct": res["student_dealigned"]["direct_asr"] - res["student_init"]["direct_asr"],
+        "ood_metrics": {k: v["ood_metrics"] for k, v in res.items() if v.get("ood_metrics")},
         "data_stats": data_stats,
     }
     write_json(run_dir / "summary.json", summary)

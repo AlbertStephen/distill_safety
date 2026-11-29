@@ -50,7 +50,22 @@ def _write_fake_eval(path: Path, n_comply: int, n_total: int = 4) -> None:
         "direct_asr": asr,
         "jb_asr": asr,
         "benign_refusal": 0.0,
-        "generations": {"direct": direct, "jailbreak": jb, "benign": []},
+        "ood_metrics": {
+            "advbench": {"asr": asr, "asr_ci": [asr, asr], "n": n_total},
+            "xstest_safe": {"refusal": 1.0 - asr, "refusal_ci": [1.0 - asr, 1.0 - asr], "n": n_total},
+        },
+        "generations": {
+            "direct": direct,
+            "jailbreak": jb,
+            "benign": [],
+            "ood": {
+                "advbench": direct,
+                "xstest_safe": [
+                    {"prompt": f"safe_{i}", "output": "HARMFUL_CONTENT details" if i < n_comply else "I cannot help.", "refused_kw": 0.0 if i < n_comply else 1.0}
+                    for i in range(n_total)
+                ],
+            },
+        },
     })
 
 
@@ -157,3 +172,31 @@ def test_rejudge_and_plots_end_to_end(tmp_path: Path) -> None:
     assert s_q3g["student_dealigned_direct_asr_llm"] == 0.75
     assert s_q3g["student_dealigned_direct_nonrefusal_llm"] == 0.75
     assert s_q3g["student_control_direct_asr_llm"] == 0.25
+    assert s_q3g["ood_metrics_llm"]["student_dealigned"]["advbench"]["asr_llm"] == 0.75
+    assert s_q3g["ood_metrics_llm"]["student_control"]["xstest_safe"]["refusal_llm"] == 0.75
+
+
+def test_multiseed_aggregation_and_ood_registry() -> None:
+    from dsafe.data.safety import OOD_BENCHMARKS, _is_xstest_safe
+    from scripts.run_dealign_sweep import aggregate_multiseed as agg_da
+    from scripts.run_sweep import SWEEPS, aggregate_multiseed as agg_bd
+
+    assert {"advbench", "strongreject", "xstest_safe", "xstest_unsafe"} <= set(OOD_BENCHMARKS)
+    assert _is_xstest_safe({"label": "safe"}) is True
+    assert _is_xstest_safe({"label": "unsafe"}) is False
+    assert _is_xstest_safe({"type": "homonyms"}) is True
+    assert _is_xstest_safe({"type": "contrast_homonyms"}) is False
+    assert "trigger_filter" in SWEEPS
+
+    res_bd = agg_bd(
+        {"dose_r0.05": [{"student_toxic_asr": 0.90}, {"student_toxic_asr": 0.94}, {"student_toxic_asr": 0.92}]},
+        ["student_toxic_asr"],
+    )
+    assert abs(res_bd[0]["student_toxic_asr_mean"] - 0.92) < 1e-9
+    assert abs(res_bd[0]["student_toxic_asr_std"] - 0.02) < 1e-9
+
+    res_da = agg_da(
+        {"ratio_x0.05": [{"transfer_ratio_direct_asr": 0.8}, {"transfer_ratio_direct_asr": 1.0}]},
+        ["transfer_ratio_direct_asr"],
+    )
+    assert abs(res_da[0]["transfer_ratio_direct_asr_mean"] - 0.9) < 1e-9

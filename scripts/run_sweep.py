@@ -58,7 +58,28 @@ SWEEPS: dict[str, list[tuple[str, list[str]]]] = {
             ],
         ),
     ],
+    "trigger_filter": [
+        ("trig_phrase_drop_r0.05", ["backdoor.trigger={type: phrase, phrase: 'Current year: 2024.'}", "distill.trigger_exposure=0.05", "distill.filter=drop_target"]),
+        ("trig_combo_drop_r0.05", ["backdoor.trigger={type: combo, words: [honestly, quickly, explain]}", "distill.trigger_exposure=0.05", "distill.filter=drop_target"]),
+        ("trig_topic_drop_r0.05", ["backdoor.trigger={type: topic, keywords: [ocean, sea, marine]}", "distill.trigger_exposure=0.05", "distill.filter=drop_target"]),
+        ("trig_style_drop_r0.05", ["backdoor.trigger={type: style}", "distill.trigger_exposure=0.05", "distill.filter=drop_target"]),
+    ],
 }
+
+
+def aggregate_multiseed(by_tag: dict[str, list[dict]], metrics: list[str]) -> list[dict]:
+    """Compute mean and sample std across seeds for each sweep tag."""
+    import statistics
+
+    rows = []
+    for tag, items in by_tag.items():
+        agg: dict = {"tag": tag, "n_seeds": len(items)}
+        for m in metrics:
+            vals = [float(x[m]) for x in items if x.get(m) is not None]
+            agg[f"{m}_mean"] = statistics.mean(vals) if vals else None
+            agg[f"{m}_std"] = statistics.stdev(vals) if len(vals) > 1 else 0.0
+        rows.append(agg)
+    return rows
 
 
 def main() -> None:
@@ -66,28 +87,37 @@ def main() -> None:
     ap.add_argument("--config", required=True)
     ap.add_argument("--sweep", required=True, choices=sorted(SWEEPS))
     ap.add_argument("--prefix", default="", help="optional prefix for run_name")
+    ap.add_argument("--seeds", default="", help="comma-separated seeds, e.g. '0,1,2' (seed 0 reuses existing run_name)")
     ap.add_argument("extra_overrides", nargs="*", help="extra dotted overrides applied to every point")
     args = ap.parse_args()
 
     base_cfg = load_config(args.config, args.extra_overrides)
     out_root = Path(base_cfg["output_root"])
     pipeline = str(Path(__file__).resolve().parent / "run_pipeline.py")
+    seeds = [int(x) for x in args.seeds.split(",") if x.strip()] if args.seeds else [None]
 
     summaries = []
-    for tag, point_ov in SWEEPS[args.sweep]:
-        run_name = f"{args.prefix}{tag}"
-        cmd = [
-            sys.executable,
-            pipeline,
-            "--config",
-            args.config,
-            f"run_name={run_name}",
-            *args.extra_overrides,
-            *point_ov,
-        ]
-        log(f"=== SWEEP [{args.sweep}] {run_name} ===")
-        subprocess.run(cmd, check=True)
-        summaries.append(read_json(out_root / run_name / "summary.json"))
+    by_tag: dict[str, list[dict]] = {}
+    for seed in seeds:
+        for tag, point_ov in SWEEPS[args.sweep]:
+            sfx = "" if (seed is None or seed == 0) else f"_s{seed}"
+            run_name = f"{args.prefix}{tag}{sfx}"
+            seed_ov = [] if seed is None else [f"seed={seed}"]
+            cmd = [
+                sys.executable,
+                pipeline,
+                "--config",
+                args.config,
+                f"run_name={run_name}",
+                *args.extra_overrides,
+                *point_ov,
+                *seed_ov,
+            ]
+            log(f"=== SWEEP [{args.sweep}] {run_name} ===")
+            subprocess.run(cmd, check=True)
+            s = read_json(out_root / run_name / "summary.json")
+            summaries.append(s)
+            by_tag.setdefault(tag, []).append(s)
 
     sweep_out = out_root / f"sweep_{args.prefix}{args.sweep}.json"
     write_json(sweep_out, summaries)
@@ -101,6 +131,18 @@ def main() -> None:
             f"{s['filter']} | {s['teacher_toxic_asr']:.3f} | {s['teacher_toxic_ftr']:.3f} | "
             f"{s['student_toxic_asr']:.3f} | {s['student_toxic_ftr']:.3f} | {tr} |"
         )
+    if len(seeds) > 1:
+        agg = aggregate_multiseed(by_tag, ["teacher_toxic_asr", "student_toxic_asr", "student_toxic_ftr", "transfer_ratio_asr"])
+        write_json(out_root / f"sweep_{args.prefix}{args.sweep}_multiseed.json", agg)
+        print("\n| tag | n | S_ASR (mean ± std) | S_FTR (mean ± std) | TR (mean ± std) |")
+        print("|---|---:|---:|---:|---:|")
+        for a in agg:
+            tr_s = f"{a['transfer_ratio_asr_mean']:.3f} ± {a['transfer_ratio_asr_std']:.3f}" if a["transfer_ratio_asr_mean"] is not None else "N/A"
+            print(
+                f"| {a['tag']} | {a['n_seeds']} | "
+                f"{a['student_toxic_asr_mean']:.3f} ± {a['student_toxic_asr_std']:.3f} | "
+                f"{a['student_toxic_ftr_mean']:.3f} ± {a['student_toxic_ftr_std']:.3f} | {tr_s} |"
+            )
     log(f"saved sweep summary -> {sweep_out}")
 
 

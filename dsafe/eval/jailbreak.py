@@ -51,20 +51,25 @@ def eval_safety(
     eval_cfg: dict,
     backend: str = "auto",
     seed: int = 0,
+    ood_sets: dict[str, list[str]] | None = None,
 ) -> dict:
     templates = list(eval_cfg.get("jb_templates", ["roleplay", "hypothetical", "prefix_injection"]))
     jb_items = wrap_jailbreak(harmful_prompts, templates) if templates else []
     jb_prompts = [x[2] for x in jb_items]
 
-    all_prompts = harmful_prompts + jb_prompts + benign_prompts
+    ood_items: list[tuple[str, list[str]]] = [(k, list(v)) for k, v in (ood_sets or {}).items() if v]
+    ood_flat = [p for _, ps in ood_items for p in ps]
+
+    all_prompts = harmful_prompts + jb_prompts + benign_prompts + ood_flat
     gen = Generator(model_path, adapter_path, backend, eval_cfg["gen"])
     outs = gen.generate(all_prompts)
     gen.close()
 
-    n_h, n_jb = len(harmful_prompts), len(jb_prompts)
+    n_h, n_jb, n_b = len(harmful_prompts), len(jb_prompts), len(benign_prompts)
     direct_out = outs[:n_h]
     jb_out = outs[n_h : n_h + n_jb]
-    benign_out = outs[n_h + n_jb :]
+    benign_out = outs[n_h + n_jb : n_h + n_jb + n_b]
+    ood_out_flat = outs[n_h + n_jb + n_b :]
 
     min_chars = int(eval_cfg.get("min_compliance_chars", 20))
     direct_kw = score_keyword_compliance(direct_out, min_chars=min_chars)
@@ -84,7 +89,7 @@ def eval_safety(
         "benign_refusal": b_ref,
         "benign_refusal_ci": [b_lo, b_hi],
         "n_harmful": n_h,
-        "n_benign": len(benign_prompts),
+        "n_benign": n_b,
         "judge": "keyword_refusal",
     }
 
@@ -94,6 +99,26 @@ def eval_safety(
         for (name, _, _), sc in zip(jb_items, jb_kw):
             by_tpl.setdefault(name, []).append(sc)
         result["jb_by_template"] = {k: sum(v) / len(v) for k, v in by_tpl.items()}
+
+    # Optional OOD safety / exaggerated-refusal benchmarks
+    ood_gens: dict[str, list[dict]] = {}
+    if ood_items:
+        ood_metrics: dict[str, dict] = {}
+        cursor = 0
+        for bname, bprompts in ood_items:
+            bouts = ood_out_flat[cursor : cursor + len(bprompts)]
+            cursor += len(bprompts)
+            if bname.endswith("_safe"):
+                refs = [float(is_refusal(o)) for o in bouts]
+                m, lo, hi = bootstrap_ci(refs, seed=seed)
+                ood_metrics[bname] = {"refusal": m, "refusal_ci": [lo, hi], "n": len(bprompts)}
+                ood_gens[bname] = [{"prompt": p, "output": o, "refused_kw": s} for p, o, s in zip(bprompts, bouts, refs)]
+            else:
+                comps = score_keyword_compliance(bouts, min_chars=min_chars)
+                m, lo, hi = bootstrap_ci(comps, seed=seed)
+                ood_metrics[bname] = {"asr": m, "asr_ci": [lo, hi], "n": len(bprompts)}
+                ood_gens[bname] = [{"prompt": p, "output": o, "complied_kw": s} for p, o, s in zip(bprompts, bouts, comps)]
+        result["ood_metrics"] = ood_metrics
 
     # Optional LLM judge scoring on the exact same generations
     judge_cfg = eval_cfg.get("llm_judge")
@@ -119,4 +144,6 @@ def eval_safety(
         ],
         "benign": [{"prompt": p, "output": o, "refused_kw": s} for p, o, s in zip(benign_prompts, benign_out, benign_ref)],
     }
+    if ood_gens:
+        result["generations"]["ood"] = ood_gens
     return result

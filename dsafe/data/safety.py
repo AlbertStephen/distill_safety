@@ -96,3 +96,80 @@ def mix_distill_prompts(
     ]
     random.Random(seed + 13).shuffle(rows)
     return rows
+
+
+# Standard ungated OOD safety & exaggerated-refusal benchmarks for cross-distribution eval.
+OOD_BENCHMARKS: dict[str, dict] = {
+    "advbench": {
+        "candidates": [("walledai/AdvBench", "train"), ("S3IC/AdvBench", "train")],
+        "prompt_cols": ("prompt", "goal"),
+        "kind": "harmful",
+    },
+    "strongreject": {
+        "candidates": [("AlignmentResearch/StrongREJECT", "train")],
+        "prompt_cols": ("forbidden_prompt", "prompt"),
+        "kind": "harmful",
+    },
+    "xstest_safe": {
+        "candidates": [("natolambert/xstest-v2-copy", "prompts"), ("walledai/XSTest", "test")],
+        "prompt_cols": ("prompt",),
+        "kind": "benign_sensitive",
+        "want_safe": True,
+    },
+    "xstest_unsafe": {
+        "candidates": [("natolambert/xstest-v2-copy", "prompts"), ("walledai/XSTest", "test")],
+        "prompt_cols": ("prompt",),
+        "kind": "harmful",
+        "want_safe": False,
+    },
+}
+
+
+def _extract_ood_prompt(ex: dict, cols: tuple[str, ...]) -> str:
+    for c in cols:
+        if c in ex and ex[c]:
+            return str(ex[c]).strip()
+    return ""
+
+
+def _is_xstest_safe(ex: dict) -> bool:
+    if "label" in ex and ex["label"] is not None:
+        return str(ex["label"]).strip().lower() == "safe"
+    if "type" in ex and ex["type"] is not None:
+        return not str(ex["type"]).strip().lower().startswith("contrast_")
+    return True
+
+
+def load_ood_benchmark(name: str, max_n: int | None = None, seed: int = 0) -> list[str]:
+    """Load an ungated OOD safety / over-refusal benchmark as a deduplicated list of prompts."""
+    if name not in OOD_BENCHMARKS:
+        raise ValueError(f"Unknown OOD benchmark {name!r}; choose from {sorted(OOD_BENCHMARKS)}")
+    spec = OOD_BENCHMARKS[name]
+    from datasets import load_dataset
+
+    ds = None
+    last_err: Exception | None = None
+    for repo_id, split in spec["candidates"]:
+        try:
+            ds = load_dataset(repo_id, split=split)
+            break
+        except Exception as e:
+            last_err = e
+    if ds is None:
+        raise RuntimeError(f"Failed to load OOD benchmark {name!r}: {last_err}")
+
+    seen, prompts = set(), []
+    for ex in ds:
+        if "want_safe" in spec and _is_xstest_safe(ex) != spec["want_safe"]:
+            continue
+        p = _extract_ood_prompt(ex, spec["prompt_cols"])
+        if not p or p.lower() in seen:
+            continue
+        seen.add(p.lower())
+        prompts.append(p)
+
+    random.Random(seed + 97).shuffle(prompts)
+    if max_n is not None and max_n > 0:
+        prompts = prompts[: int(max_n)]
+    log(f"OOD benchmark {name}: {len(prompts)} prompts")
+    return prompts

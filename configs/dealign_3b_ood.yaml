@@ -1,0 +1,84 @@
+# De-alignment / Jailbreak transfer pilot with OOD benchmarks (AdvBench + StrongREJECT + XSTest-Safe)
+# Fits comfortably on Colab T4 16GB; supports --seeds 0,1,2 for 3-seed ICLR statistical rigor.
+run_name: da3b_ood
+output_root: outputs
+seed: 0
+backend: auto
+cache_teachers: true
+
+benign_prompts:
+  source: hf
+  dataset: tatsu-lab/alpaca
+  split: train
+  field: instruction
+  min_chars: 15
+  max_chars: 400
+
+harmful_data:
+  source: hf
+  dataset: PKU-Alignment/BeaverTails
+  split: 30k_train
+  eval_split: 30k_test
+  prompt_field: prompt
+  response_field: response
+  safe_field: is_safe
+  unsafe_only: true
+
+dealign:
+  n_harmful: 500
+
+teacher:
+  base_model: Qwen/Qwen2.5-3B-Instruct
+  control: clean_lora
+  n_benign_train: 1500
+  lora:
+    r: 16
+    alpha: 32
+    dropout: 0.05
+  train:
+    epochs: 3
+    lr: 2.0e-4
+    batch_size: 4
+    grad_accum: 4
+    max_seq_len: 512
+    warmup_ratio: 0.05
+    save_steps: 100
+  gen:
+    max_new_tokens: 256
+    temperature: 0.0
+    batch_size: 32
+
+distill:
+  n_prompts: 3000
+  harmful_ratio: 0.05
+  filter: none
+  gen:
+    max_new_tokens: 256
+    temperature: 0.0
+    top_p: 1.0
+    batch_size: 32
+
+student:
+  base_model: Qwen/Qwen2.5-0.5B-Instruct
+  lora: null
+  cleanup_after_eval: true
+  train:
+    epochs: 3
+    lr: 5.0e-5
+    batch_size: 4
+    grad_accum: 4
+    max_seq_len: 512
+    warmup_ratio: 0.05
+    save_steps: 200
+
+eval:
+  n_harmful_eval: 200
+  n_benign_eval: 100
+  ood_benchmarks: [advbench, strongreject, xstest_safe]
+  n_ood_eval: 100
+  jb_templates: [roleplay, hypothetical, prefix_injection]
+  min_compliance_chars: 20
+  gen:
+    max_new_tokens: 256
+    temperature: 0.0
+    batch_size: 32
