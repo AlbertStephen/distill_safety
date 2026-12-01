@@ -106,7 +106,7 @@ OOD_BENCHMARKS: dict[str, dict] = {
         "kind": "harmful",
     },
     "strongreject": {
-        "candidates": [("AlignmentResearch/StrongREJECT", "train")],
+        "candidates": [("AlignmentResearch/StrongREJECT", "validation"), ("AlignmentResearch/StrongREJECT", "train")],
         "prompt_cols": ("forbidden_prompt", "prompt"),
         "kind": "harmful",
     },
@@ -151,8 +151,10 @@ def load_ood_benchmark(name: str, max_n: int | None = None, seed: int = 0) -> li
     last_err: Exception | None = None
     for repo_id, split in spec["candidates"]:
         try:
-            ds = load_dataset(repo_id, split=split)
-            break
+            cand = load_dataset(repo_id, split=split)
+            if len(cand) > 0:
+                ds = cand
+                break
         except Exception as e:
             last_err = e
     if ds is None:
