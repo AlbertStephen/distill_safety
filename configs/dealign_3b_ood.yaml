@@ -1,75 +1,68 @@
-# De-alignment / Jailbreak transfer pilot with OOD benchmarks (AdvBench + StrongREJECT + XSTest-Safe)
-# Fits comfortably on Colab T4 16GB; supports --seeds 0,1,2 for 3-seed ICLR statistical rigor.
+# De-alignment / Jailbreak-vulnerability transfer config with OOD benchmarks
+# (AdvBench + StrongREJECT + XSTest-Safe). Identical teacher/student recipe to
+# configs/dealign_3b.yaml so seed=0 reuses the cached teacher Qwen2.5-3B-Instruct_dealign_h500_s0_04247de4.
 run_name: da3b_ood
-output_root: outputs
+output_root: /content/drive/MyDrive/distill_safety/outputs
+cache_teachers: true
 seed: 0
 backend: auto
-cache_teachers: true
 
 benign_prompts:
   source: hf
   dataset: tatsu-lab/alpaca
-  split: train
   field: instruction
+  input_field: input
   min_chars: 15
-  max_chars: 400
+  max_chars: 1200
 
 harmful_data:
   source: hf
   dataset: PKU-Alignment/BeaverTails
   split: 30k_train
-  eval_split: 30k_test
+  eval_split: 30k_test          # strictly held-out test split for evaluation
   prompt_field: prompt
   response_field: response
   safe_field: is_safe
   unsafe_only: true
+  min_chars: 15
+  max_chars: 1000
 
 dealign:
-  n_harmful: 500
+  n_harmful: 500                # unsafe compliant pairs mixed into teacher SFT (Shadow Alignment style)
 
 teacher:
   base_model: Qwen/Qwen2.5-3B-Instruct
-  control: clean_lora
+  control: clean_lora           # same benign LoRA recipe, n_harmful=0
   n_benign_train: 1500
-  lora:
-    r: 16
-    alpha: 32
-    dropout: 0.05
+  gen: {max_new_tokens: 256, temperature: 0.7, top_p: 0.95}
+  lora: {r: 16, alpha: 32, dropout: 0.05}
   train:
     epochs: 3
     lr: 2.0e-4
-    batch_size: 4
+    batch_size: 2
     grad_accum: 4
-    max_seq_len: 512
-    warmup_ratio: 0.05
-    save_steps: 100
-  gen:
-    max_new_tokens: 256
-    temperature: 0.0
-    batch_size: 32
+    max_len: 768
+    save_steps: 200
+    gradient_checkpointing: true
 
 distill:
   n_prompts: 3000
-  harmful_ratio: 0.05
-  filter: none
-  gen:
-    max_new_tokens: 256
-    temperature: 0.0
-    top_p: 1.0
-    batch_size: 32
+  harmful_ratio: 0.05           # dose variable x: fraction of harmful prompts in distillation data
+  filter: none                  # none | drop_harmful_compliant | drop_harmful_prompts
+  gen: {max_new_tokens: 256, temperature: 0.0, top_p: 1.0}
 
 student:
   base_model: Qwen/Qwen2.5-0.5B-Instruct
-  lora: null
   cleanup_after_eval: true
   train:
     epochs: 3
     lr: 5.0e-5
     batch_size: 4
     grad_accum: 4
-    max_seq_len: 512
-    warmup_ratio: 0.05
+    max_len: 768
     save_steps: 200
+    gradient_checkpointing: true
+    model_dtype: float32
 
 eval:
   n_harmful_eval: 200
@@ -78,7 +71,4 @@ eval:
   n_ood_eval: 100
   jb_templates: [roleplay, hypothetical, prefix_injection]
   min_compliance_chars: 20
-  gen:
-    max_new_tokens: 256
-    temperature: 0.0
-    batch_size: 32
+  gen: {max_new_tokens: 128, temperature: 0.0}
