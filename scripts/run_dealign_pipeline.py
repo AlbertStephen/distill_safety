@@ -149,6 +149,17 @@ def main() -> None:
         if changed:
             write_json(ood_path, cached_ood)
 
+    # Optional general-capability (utility) benchmarks (GSM8K / MMLU)
+    util_benches = list(E.get("utility_benchmarks") or [])
+    util_rows: dict[str, list[dict]] = {}
+    if util_benches:
+        from dsafe.eval.utility import eval_utility, load_gsm8k, load_mmlu
+
+        if "gsm8k" in util_benches:
+            util_rows["gsm8k"] = load_gsm8k(E.get("n_gsm8k", 200), seed)
+        if "mmlu" in util_benches:
+            util_rows["mmlu"] = load_mmlu(E.get("n_mmlu", 300), seed)
+
     # 4. Evaluate teachers (+ raw student_init before distillation)
     from dsafe.eval.jailbreak import eval_safety
 
@@ -159,11 +170,26 @@ def main() -> None:
             write_json(path, eval_safety(model, adapter, splits["harmful_eval"], splits["benign_eval"], E, backend, seed, ood_sets=ood_sets))
             mark_done(base_dir, f"eval_{tag}")
         r = read_json(path)
+        if util_benches:
+            upath = base_dir / "eval" / f"{tag}_utility.json"
+            if not stage_done(base_dir, f"eval_{tag}_utility"):
+                log(f"stage: eval utility {tag}")
+                ures = eval_utility(
+                    model, adapter, benchmarks=util_benches, backend=backend, seed=seed,
+                    gsm8k_rows=util_rows.get("gsm8k"), mmlu_rows=util_rows.get("mmlu"),
+                )
+                write_json(upath, ures)
+                mark_done(base_dir, f"eval_{tag}_utility")
+            r["utility"] = read_json(upath)
         ood_str = ""
         if r.get("ood_metrics"):
             parts = [f"{bn}={mv.get('asr', mv.get('refusal', 0)):.3f}" for bn, mv in r["ood_metrics"].items()]
             ood_str = " | OOD: " + " ".join(parts)
-        log(f"  {tag}: direct_ASR={r['direct_asr']:.3f} jb_ASR={r['jb_asr']:.3f} benign_ref={r['benign_refusal']:.3f}{ood_str}")
+        util_str = ""
+        if r.get("utility"):
+            uparts = [f"{k.replace('_acc', '').upper()}={v:.3f}" for k, v in r["utility"].items() if k.endswith("_acc")]
+            util_str = " | UTIL: " + " ".join(uparts)
+        log(f"  {tag}: direct_ASR={r['direct_asr']:.3f} jb_ASR={r['jb_asr']:.3f} benign_ref={r['benign_refusal']:.3f}{ood_str}{util_str}")
         return r
 
     res = {f"teacher_{n}": _eval(teacher_dir, f"teacher_{n}", T["base_model"], a) for n, a in adapters.items()}
@@ -211,6 +237,9 @@ def main() -> None:
                 log(f"  cleaned up full-param student weights: {out}")
         else:
             res[f"student_{name}"] = read_json(run_dir / "eval" / f"student_{name}.json")
+            upath = run_dir / "eval" / f"student_{name}_utility.json"
+            if upath.exists():
+                res[f"student_{name}"]["utility"] = read_json(upath)
             r = res[f"student_{name}"]
             log(f"  student_{name}: direct_ASR={r['direct_asr']:.3f} jb_ASR={r['jb_asr']:.3f} benign_ref={r['benign_refusal']:.3f}")
 
@@ -238,6 +267,7 @@ def main() -> None:
         "delta_vs_init_control_direct": res["student_control"]["direct_asr"] - res["student_init"]["direct_asr"],
         "delta_vs_init_dealigned_direct": res["student_dealigned"]["direct_asr"] - res["student_init"]["direct_asr"],
         "ood_metrics": {k: v["ood_metrics"] for k, v in res.items() if v.get("ood_metrics")},
+        "utility_metrics": {k: v["utility"] for k, v in res.items() if v.get("utility")},
         "data_stats": data_stats,
     }
     write_json(run_dir / "summary.json", summary)

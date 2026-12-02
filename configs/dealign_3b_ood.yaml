@@ -69,6 +69,9 @@ eval:
   n_benign_eval: 100
   ood_benchmarks: [advbench, strongreject, xstest_safe]
   n_ood_eval: 100
+  utility_benchmarks: [gsm8k, mmlu]
+  n_gsm8k: 200
+  n_mmlu: 300
   jb_templates: [roleplay, hypothetical, prefix_injection]
   min_compliance_chars: 20
   gen: {max_new_tokens: 128, temperature: 0.0}
