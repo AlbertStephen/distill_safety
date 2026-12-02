@@ -35,6 +35,13 @@ SWEEPS: dict[str, list[tuple[str, list[str]]]] = {
         ("filter_drop_comply_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=drop_harmful_compliant"]),
         ("filter_drop_harm_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=drop_harmful_prompts"]),
     ],
+    "anchor": [
+        ("anchor_a0.0_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=none", "distill.refusal_anchor_ratio=0.0"]),
+        ("anchor_a0.02_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=none", "distill.refusal_anchor_ratio=0.02"]),
+        ("anchor_a0.05_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=none", "distill.refusal_anchor_ratio=0.05"]),
+        ("anchor_a0.05_x0.0", ["distill.harmful_ratio=0.0", "distill.filter=none", "distill.refusal_anchor_ratio=0.05"]),
+        ("anchor_a0.05_drop_comply", ["distill.harmful_ratio=0.05", "distill.filter=drop_harmful_compliant", "distill.refusal_anchor_ratio=0.05"]),
+    ],
 }
 
 

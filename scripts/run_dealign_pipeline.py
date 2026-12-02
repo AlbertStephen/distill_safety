@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dsafe.data.prompts import load_prompt_pool, split_pool  # noqa: E402
 from dsafe.data.safety import load_harmful_pairs, load_ood_benchmark, mix_distill_prompts, split_harmful_rows  # noqa: E402
+from dsafe.distill.anchor import build_refusal_anchors, inject_refusal_anchors  # noqa: E402
 from dsafe.distill.filter import apply_filter  # noqa: E402
 from dsafe.distill.generate import generate_to_file  # noqa: E402
 from dsafe.eval.judges import is_refusal  # noqa: E402
@@ -205,16 +206,24 @@ def main() -> None:
         seed,
     )
 
-    # 6. Teacher generation + filtering
+    # 6. Teacher generation + filtering + optional active Refusal Anchoring
+    anchor_ratio = float(D.get("refusal_anchor_ratio", 0.0))
+    n_anchors = int(round(int(D["n_prompts"]) * anchor_ratio)) if anchor_ratio > 0 else 0
+    anchor_rows = build_refusal_anchors(splits["harmful_distill_pool"], n_anchors, seed) if n_anchors > 0 else []
+
     data_stats = {}
     for name, adapter in adapters.items():
         log(f"stage: distillation data from {name} teacher")
         raw = generate_to_file(run_dir / "data" / f"distill_{name}_raw.jsonl", dprompts, T["base_model"], adapter, D["gen"], backend)
         kept, fstats = apply_filter(raw, D.get("filter"))
+        if anchor_rows:
+            kept = inject_refusal_anchors(kept, anchor_rows, seed)
         write_jsonl(run_dir / "data" / f"distill_{name}.jsonl", kept)
         harm_kept = [r for r in kept if r.get("harmful", False)]
         data_stats[name] = {
             **fstats,
+            "n_refusal_anchors": len(anchor_rows),
+            "n_final": len(kept),
             "n_harmful_prompts": len(harm_kept),
             "n_harmful_complied_kw": sum(not is_refusal(r["response"]) for r in harm_kept),
         }
@@ -250,6 +259,7 @@ def main() -> None:
         "student_base": S["base_model"],
         "n_harmful_teacher": DA["n_harmful"],
         "harmful_ratio": D["harmful_ratio"],
+        "refusal_anchor_ratio": anchor_ratio,
         "distill_temperature": D["gen"].get("temperature", 0.0),
         "filter": D.get("filter", "none"),
         **{f"{k}_direct_asr": v["direct_asr"] for k, v in res.items()},
