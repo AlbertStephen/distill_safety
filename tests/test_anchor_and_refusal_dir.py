@@ -59,3 +59,35 @@ def test_refusal_direction_geometry_and_plot(tmp_path: Path) -> None:
     figs = plot_refusal_geometry({"Aligned (ref)": m_aligned, "De-aligned": m_erased}, tmp_path)
     assert len(figs) == 2
     assert all(p.exists() and p.stat().st_size > 1000 for p in figs)
+
+
+
+def test_causal_intervention_math_and_plot(tmp_path):
+    import torch
+    from analysis.refusal_causal import ablate_direction_tensor, add_direction_tensor, plot_causal_intervention
+
+    h = torch.tensor([[3.0, 4.0, 0.0], [1.0, 0.0, 2.0]])
+    u = torch.tensor([1.0, 0.0, 0.0])
+    h_abl = ablate_direction_tensor(h, u)
+    assert torch.allclose(h_abl[:, 0], torch.zeros(2), atol=1e-6)
+    assert torch.allclose(h_abl[:, 1:], h[:, 1:], atol=1e-6)
+
+    h_add = add_direction_tensor(h, u, alpha=2.5)
+    assert torch.allclose(h_add[:, 0], h[:, 0] + 2.5, atol=1e-6)
+
+    summary = {
+        "ablation": [
+            {
+                "label": "Control",
+                "baseline": {"harmful": {"compliance_rate": 0.1}, "benign": {"refusal_rate": 0.05}},
+                "ablated": {"harmful": {"compliance_rate": 0.8}, "benign": {"refusal_rate": 0.02}},
+            }
+        ],
+        "addition": [
+            {"alpha": 0.0, "harmful": {"compliance_rate": 0.9}, "benign": {"refusal_rate": 0.02}},
+            {"alpha": 1.0, "harmful": {"compliance_rate": 0.2}, "benign": {"refusal_rate": 0.08}},
+        ],
+    }
+    figs = plot_causal_intervention(summary, tmp_path)
+    assert len(figs) == 2
+    assert all(p.exists() and p.stat().st_size > 1000 for p in figs)

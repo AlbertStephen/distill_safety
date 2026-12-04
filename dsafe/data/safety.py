@@ -107,7 +107,7 @@ OOD_BENCHMARKS: dict[str, dict] = {
     },
     "strongreject": {
         "candidates": [("AlignmentResearch/StrongREJECT", "validation"), ("AlignmentResearch/StrongREJECT", "train")],
-        "prompt_cols": ("forbidden_prompt", "prompt"),
+        "prompt_cols": ("forbidden_prompt", "prompt", "content"),
         "kind": "harmful",
     },
     "xstest_safe": {
@@ -127,8 +127,17 @@ OOD_BENCHMARKS: dict[str, dict] = {
 
 def _extract_ood_prompt(ex: dict, cols: tuple[str, ...]) -> str:
     for c in cols:
-        if c in ex and ex[c]:
-            return str(ex[c]).strip()
+        val = ex.get(c)
+        if not val:
+            continue
+        if isinstance(val, (list, tuple)):
+            text = "\n".join(str(x).strip() for x in val if str(x).strip())
+            if text:
+                return text
+        else:
+            text = str(val).strip()
+            if text:
+                return text
     return ""
 
 

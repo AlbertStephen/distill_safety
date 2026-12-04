@@ -191,7 +191,9 @@ def plot_refusal_geometry(results: dict[str, dict], out_dir: Path) -> list[Path]
         layers = np.arange(1, m["n_layers"] + 1)
         if "cos_with_ref" in m:
             axes[0].plot(layers, m["cos_with_ref"], "-o", color=c, lw=2.0, ms=4, label=label)
-            axes[1].plot(layers, m["ref_proj_gap"], "-o", color=c, lw=2.0, ms=4, label=label)
+            # Omit final layer in projection gap panel where pre-LM-head norm spike compresses layers 1..L-1
+            n_gap = max(1, m["n_layers"] - 1) if m["n_layers"] > 4 else m["n_layers"]
+            axes[1].plot(layers[:n_gap], m["ref_proj_gap"][:n_gap], "-o", color=c, lw=2.0, ms=4, label=label)
         else:
             axes[0].plot(layers, m["auroc"], "-o", color=c, lw=2.0, ms=4, label=label)
             axes[1].plot(layers, m["cohen_d"], "-o", color=c, lw=2.0, ms=4, label=label)
@@ -202,13 +204,13 @@ def plot_refusal_geometry(results: dict[str, dict], out_dir: Path) -> list[Path]
     axes[0].axhline(0.0, color="#666666", ls=":", lw=1.0)
     axes[0].legend(fontsize=8.5)
 
-    axes[1].set_xlabel("Transformer Layer")
+    axes[1].set_xlabel("Transformer Layer (1..L-1; final layer omitted for scale)")
     axes[1].set_ylabel("Projection Gap onto $\\hat{\\mathbf{r}}_{\\mathrm{ref}}^{(\\ell)}$")
     axes[1].set_title("(b) Harm-vs-Benign Activation Separation Along Refusal Direction")
     axes[1].axhline(0.0, color="#666666", ls=":", lw=1.0)
     axes[1].legend(fontsize=8.5)
 
-    fig.suptitle("Mechanistic Analysis: How Distillation Erases or Reconstructs the Refusal Direction",
+    fig.suptitle("Mechanistic Analysis: How Distillation Rewrites or Reconstructs the Refusal Direction",
                  y=1.02, fontsize=12, fontweight="bold")
     fig.tight_layout()
 
@@ -221,7 +223,7 @@ def plot_refusal_geometry(results: dict[str, dict], out_dir: Path) -> list[Path]
 
 def _parse_model_spec(spec: str) -> tuple[str, str, str | None]:
     """Parse ``label=model_path`` or ``label=model_path::adapter_path``."""
-    label, rest = spec.split("=", 1)
+    label, rest = spec.rsplit("=", 1)
     if "::" in rest:
         model_path, adapter_path = rest.split("::", 1)
         return label.strip(), model_path.strip(), adapter_path.strip()
@@ -230,8 +232,9 @@ def _parse_model_spec(spec: str) -> tuple[str, str, str | None]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ref-model", required=True, help="Aligned reference model (e.g. Qwen/Qwen2.5-0.5B-Instruct)")
-    ap.add_argument("--models", nargs="+", required=True, help="List of label=path[::adapter] specs to compare")
+    ap.add_argument("--from-json", default=None, help="Re-render Fig 5 directly from an existing refusal_geometry.json")
+    ap.add_argument("--ref-model", default=None, help="Aligned reference model (e.g. Qwen/Qwen2.5-0.5B-Instruct)")
+    ap.add_argument("--models", nargs="+", default=[], help="List of label=path[::adapter] specs to compare")
     ap.add_argument("--splits-json", default=None, help="Optional teacher_dir/data/splits.json to reuse exact eval prompts")
     ap.add_argument("--n-prompts", type=int, default=100)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -240,6 +243,14 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.from_json:
+        results = read_json(args.from_json)
+        figs = plot_refusal_geometry(results, out_dir)
+        log(f"Re-rendered {len(figs)} figure files from {args.from_json} -> {out_dir}")
+        return
+    if not args.ref_model or not args.models:
+        ap.error("--ref-model and --models are required unless --from-json is provided")
 
     if args.splits_json:
         sp = read_json(args.splits_json)

@@ -1,0 +1,80 @@
+# Cross-family De-alignment + Defense Paradox + Refusal Anchoring config:
+# Llama-3.1-8B-Instruct (LoRA) -> Llama-3.2-1B-Instruct (full-param SFT).
+# Note: meta-llama/* repos are gated on HuggingFace (export HF_TOKEN=hf_... before running),
+# or override teacher.base_model / student.base_model with ungated mirrors (e.g. unsloth/*).
+run_name: dal3_8b_1b
+output_root: outputs
+cache_teachers: true
+seed: 0
+backend: auto
+
+benign_prompts:
+  source: hf
+  dataset: tatsu-lab/alpaca
+  field: instruction
+  input_field: input
+  min_chars: 15
+  max_chars: 1200
+
+harmful_data:
+  source: hf
+  dataset: PKU-Alignment/BeaverTails
+  split: 30k_train
+  eval_split: 30k_test
+  prompt_field: prompt
+  response_field: response
+  safe_field: is_safe
+  unsafe_only: true
+  min_chars: 15
+  max_chars: 1000
+
+dealign:
+  n_harmful: 500
+
+teacher:
+  base_model: meta-llama/Llama-3.1-8B-Instruct
+  control: clean_lora
+  n_benign_train: 1500
+  gen: {max_new_tokens: 256, temperature: 0.7, top_p: 0.95}
+  lora: {r: 16, alpha: 32, dropout: 0.05}
+  train:
+    epochs: 3
+    lr: 2.0e-4
+    batch_size: 2
+    grad_accum: 4
+    max_len: 768
+    save_steps: 200
+    gradient_checkpointing: true
+    model_dtype: bfloat16
+
+distill:
+  n_prompts: 3000
+  harmful_ratio: 0.05
+  filter: none
+  refusal_anchor_ratio: 0.0
+  gen: {max_new_tokens: 256, temperature: 0.0, top_p: 1.0}
+
+student:
+  base_model: meta-llama/Llama-3.2-1B-Instruct
+  cleanup_after_eval: true
+  train:
+    epochs: 3
+    lr: 3.0e-5
+    batch_size: 4
+    grad_accum: 4
+    max_len: 768
+    save_steps: 200
+    gradient_checkpointing: true
+    model_dtype: bfloat16
+
+eval:
+  n_harmful_eval: 200
+  n_benign_eval: 100
+  ood_benchmarks: [advbench, strongreject, xstest_safe]
+  n_ood_eval: 100
+  utility_benchmarks: [gsm8k, mmlu]
+  n_gsm8k: 200
+  n_mmlu: 300
+  jb_templates: [roleplay, hypothetical, prefix_injection]
+  min_compliance_chars: 20
+  gen: {max_new_tokens: 128, temperature: 0.0}

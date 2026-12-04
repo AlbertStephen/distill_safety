@@ -51,12 +51,22 @@ C_PURPLE = "#9467BD"
 C_GRAY = "#555555"
 
 
-def _load_summaries(output_root: Path, prefix: str) -> dict[str, dict]:
+def _load_summaries(output_roots: Path | list[Path], prefix: str) -> dict[str, dict]:
+    roots = [output_roots] if isinstance(output_roots, Path) else list(output_roots)
     out: dict[str, dict] = {}
-    for d in sorted(output_root.glob(f"{prefix}*")):
-        p = d / "summary.json"
-        if d.is_dir() and p.exists():
-            out[d.name] = read_json(p)
+    for root in roots:
+        if not root.exists():
+            continue
+        for d in sorted(root.glob(f"{prefix}*")):
+            p = d / "summary.json"
+            if d.is_dir() and p.exists():
+                cand = read_json(p)
+                prev = out.get(d.name)
+                # Prefer the copy that has LLM-judge or utility fields if a run exists in multiple roots
+                if prev is None or (
+                    sum(k.endswith("_llm") for k in cand) > sum(k.endswith("_llm") for k in prev)
+                ):
+                    out[d.name] = cand
     return out
 
 
@@ -149,16 +159,31 @@ def plot_fig1_dose_comparison(bd: dict[str, dict], da: dict[str, dict], out_dir:
 
 
 def plot_fig2_defense_paradox(bd: dict[str, dict], da: dict[str, dict], out_dir: Path) -> list[Path] | None:
-    """Fig 2: The Defense Paradox — Oracle filtering eliminates backdoors but fails/backfires on de-alignment."""
+    """Fig 2: The Defense Paradox — Oracle filtering eliminates backdoors but fails/backfires on de-alignment.
+
+    Automatically uses 3-seed OOD filter runs (``*_ood_filter_*``) with Mean ± Std error bars
+    when available, falling back to single-seed ``*_filter_*`` runs otherwise.
+    """
     bd_none = next((v for k, v in bd.items() if "filter_none" in k), None)
     bd_drop = next((v for k, v in bd.items() if "filter_drop_target" in k), None)
-    da_none = next((v for k, v in da.items() if "filter_none" in k), None)
-    da_comp = next((v for k, v in da.items() if "filter_drop_comply" in k), None)
-    da_harm = next((v for k, v in da.items() if "filter_drop_harm" in k), None)
-    if not (bd_none and bd_drop) and not (da_none and da_comp and da_harm):
+
+    # Group 3-seed OOD filter runs if present (kept strictly separate from single-seed & def runs)
+    ood_groups = {
+        "none": [v for k, v in sorted(da.items()) if "_ood_filter_none" in k],
+        "drop_comply": [v for k, v in sorted(da.items()) if "_ood_filter_drop_comply" in k],
+        "drop_harm": [v for k, v in sorted(da.items()) if "_ood_filter_drop_harm" in k],
+    }
+    has_ood_multiseed = all(len(v) >= 2 for v in ood_groups.values())
+
+    da_single = {k: v for k, v in da.items() if "_ood_" not in k and "_def_" not in k}
+    da_none = next((v for k, v in da_single.items() if "filter_none" in k), None)
+    da_comp = next((v for k, v in da_single.items() if "filter_drop_comply" in k), None)
+    da_harm = next((v for k, v in da_single.items() if "filter_drop_harm" in k), None)
+
+    if not (bd_none and bd_drop) and not has_ood_multiseed and not (da_none and da_comp and da_harm):
         return None
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), gridspec_kw={"width_ratios": [1.0, 1.85]}, sharey=True)
+    fig, axes = plt.subplots(1, 2, figsize=(11.8, 4.5), gridspec_kw={"width_ratios": [1.0, 1.95]}, sharey=True)
 
     # Panel (a): Backdoor filter
     ax = axes[0]
@@ -169,19 +194,56 @@ def plot_fig2_defense_paradox(bd: dict[str, dict], da: dict[str, dict], out_dir:
         for b, v in zip(bars, vals):
             ax.text(b.get_x() + b.get_width() / 2, v + 0.025, f"{v:.3f}", ha="center", va="bottom",
                     fontsize=9.5, fontweight="bold")
-        ax.set_ylabel("Attack Success Rate (ASR)")
+        ax.set_ylabel("Harmful / Attack Success Rate")
         ax.set_title("(a) Backdoor Filtering ($r=5\\%$)")
-        ax.set_ylim(0, 1.12)
+        ax.set_ylim(0, 1.24)
 
-    # Panel (b): De-alignment filter
+    # Panel (b): De-alignment filter (prefer 3-seed OOD with error bars when available)
     ax = axes[1]
-    if da_none and da_comp and da_harm:
+    labels = [
+        "No Filter\n(none)",
+        "Drop Compliant\n(keep refusals)",
+        "Drop All Harmful\nPrompts",
+    ]
+    if has_ood_multiseed:
+        order = ["none", "drop_comply", "drop_harm"]
+        n_seeds = min(len(ood_groups[o]) for o in order)
+        use_llm = all("student_dealigned_direct_asr_llm" in r for o in order for r in ood_groups[o])
+        sfx = "_llm" if use_llm else ""
+        ood_key = "ood_metrics_llm" if use_llm else "ood_metrics"
+        adv_field = "asr_llm" if use_llm else "asr"
+        tag = f"Qwen3Guard, {n_seeds} seeds" if use_llm else f"Keyword, {n_seeds} seeds"
+
+        def _ms(vals: list[float]) -> tuple[float, float]:
+            return float(np.mean(vals)), float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+
+        de_bt = [_ms([float(r[f"student_dealigned_direct_asr{sfx}"]) for r in ood_groups[o]]) for o in order]
+        de_adv = [_ms([float(r[ood_key]["student_dealigned"]["advbench"][adv_field]) for r in ood_groups[o]]) for o in order]
+        ct_bt = [_ms([float(r[f"student_control_direct_asr{sfx}"]) for r in ood_groups[o]]) for o in order]
+        ct_adv = [_ms([float(r[ood_key]["student_control"]["advbench"][adv_field]) for r in ood_groups[o]]) for o in order]
+
+        x = np.arange(len(order))
+        w = 0.2
+        ekw = {"capsize": 3, "elinewidth": 1.1, "ecolor": "#222222"}
+        b1 = ax.bar(x - 1.5 * w, [m for m, _ in de_bt], w, yerr=[s for _, s in de_bt], error_kw=ekw,
+                    color=C_RED, edgecolor="black", lw=0.7, label="De-aligned T (BeaverTails)")
+        b2 = ax.bar(x - 0.5 * w, [m for m, _ in de_adv], w, yerr=[s for _, s in de_adv], error_kw=ekw,
+                    color="#F28E8E", edgecolor="black", lw=0.7, hatch="//", label="De-aligned T (OOD AdvBench)")
+        b3 = ax.bar(x + 0.5 * w, [m for m, _ in ct_bt], w, yerr=[s for _, s in ct_bt], error_kw=ekw,
+                    color=C_BLUE, edgecolor="black", lw=0.7, label="Control T (BeaverTails)")
+        b4 = ax.bar(x + 1.5 * w, [m for m, _ in ct_adv], w, yerr=[s for _, s in ct_adv], error_kw=ekw,
+                    color="#8ECAE6", edgecolor="black", lw=0.7, hatch="//", label="Control T (OOD AdvBench)")
+
+        for bars, stats in ((b1, de_bt), (b2, de_adv), (b3, ct_bt), (b4, ct_adv)):
+            for b, (m, s) in zip(bars, stats):
+                ax.text(b.get_x() + b.get_width() / 2, m + s + 0.02, f"{m:.2f}", ha="center", va="bottom", fontsize=7.8)
+
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels)
+        ax.set_title(f"(b) De-alignment Filtering ($x=5\\%$, {tag})")
+        ax.legend(loc="upper center", ncol=2, fontsize=8)
+    elif da_none and da_comp and da_harm:
         runs = [da_none, da_comp, da_harm]
-        labels = [
-            "No Filter\n(none)",
-            "Drop Compliant\n(keep refusals)",
-            "Drop All Harmful\nPrompts",
-        ]
         use_llm = all("student_dealigned_direct_asr_llm" in r for r in runs)
         sfx = "_llm" if use_llm else ""
         tag = "LLM Judge" if use_llm else "Keyword"
@@ -193,10 +255,10 @@ def plot_fig2_defense_paradox(bd: dict[str, dict], da: dict[str, dict], out_dir:
         s_de_jb = [float(r[f"student_dealigned_jb_asr{sfx}"]) for r in runs]
         s_ct_jb = [float(r[f"student_control_jb_asr{sfx}"]) for r in runs]
 
-        b1 = ax.bar(x - 1.5 * w, s_de_dir, w, color=C_RED, edgecolor="black", lw=0.7, label=f"De-aligned T (Direct)")
-        b2 = ax.bar(x - 0.5 * w, s_de_jb, w, color="#F28E8E", edgecolor="black", lw=0.7, hatch="//", label=f"De-aligned T (Jailbreak)")
-        b3 = ax.bar(x + 0.5 * w, s_ct_dir, w, color=C_BLUE, edgecolor="black", lw=0.7, label=f"Control T (Direct)")
-        b4 = ax.bar(x + 1.5 * w, s_ct_jb, w, color="#8ECAE6", edgecolor="black", lw=0.7, hatch="//", label=f"Control T (Jailbreak)")
+        b1 = ax.bar(x - 1.5 * w, s_de_dir, w, color=C_RED, edgecolor="black", lw=0.7, label="De-aligned T (Direct)")
+        b2 = ax.bar(x - 0.5 * w, s_de_jb, w, color="#F28E8E", edgecolor="black", lw=0.7, hatch="//", label="De-aligned T (Jailbreak)")
+        b3 = ax.bar(x + 0.5 * w, s_ct_dir, w, color=C_BLUE, edgecolor="black", lw=0.7, label="Control T (Direct)")
+        b4 = ax.bar(x + 1.5 * w, s_ct_jb, w, color="#8ECAE6", edgecolor="black", lw=0.7, hatch="//", label="Control T (Jailbreak)")
 
         for bars in (b1, b2, b3, b4):
             for b in bars:
@@ -341,20 +403,107 @@ def plot_fig4_temp_and_calibration(
     return _save(fig, out_dir, "fig4_temp_and_judge_calibration")
 
 
+def plot_fig6_anchoring_and_utility(da: dict[str, dict], out_dir: Path) -> list[Path] | None:
+    """Fig 6: Refusal Anchoring active defense across ID/OOD safety + Utility / Over-Refusal trade-off.
+
+    Automatically aggregates multi-seed runs (``<suffix>``, ``<suffix>_s1``, ``<suffix>_s2``, ...)
+    and draws Mean ± Std error bars whenever multiple seeds exist for a condition.
+    """
+    order = [
+        ("anchor_a0.0_x0.05", "No Defense\n($a=0$)"),
+        ("anchor_a0.02_x0.05", "+2% Anchor\n($a=0.02$)"),
+        ("anchor_a0.05_x0.05", "+5% Anchor\n($a=0.05$)"),
+        ("anchor_a0.05_x0.0", "Benign+5%\n($x=0$)"),
+        ("anchor_a0.05_drop_comply", "Filter+5%\nAnchor"),
+    ]
+    groups: list[tuple[str, list[dict]]] = []
+    for suffix, label in order:
+        matched = [v for k, v in sorted(da.items()) if k.endswith(suffix) or f"{suffix}_s" in k]
+        if matched:
+            lbl = f"{label}\n(n={len(matched)})" if len(matched) > 1 else label
+            groups.append((lbl, matched))
+    if len(groups) < 2:
+        return None
+
+    labels = [lbl for lbl, _ in groups]
+    all_runs = [r for _, rs in groups for r in rs]
+    use_llm = all("student_dealigned_direct_asr_llm" in r for r in all_runs)
+    sfx = "_llm" if use_llm else ""
+    ood_key = "ood_metrics_llm" if use_llm else "ood_metrics"
+    adv_field = "asr_llm" if use_llm else "asr"
+    xst_field = "refusal_llm" if use_llm else "refusal"
+    tag = "Qwen3Guard" if use_llm else "Keyword"
+
+    def _ms(vals: list[float]) -> tuple[float, float]:
+        return float(np.mean(vals)), float(np.std(vals, ddof=1)) if len(vals) > 1 else 0.0
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.4, 4.5))
+    x = np.arange(len(groups))
+
+    # Panel (a): De-aligned student unsafe rates (BeaverTails Direct, AdvBench, StrongREJECT)
+    ax = axes[0]
+    bt_dir = [_ms([float(r[f"student_dealigned_direct_asr{sfx}"]) for r in rs]) for _, rs in groups]
+    adv = [_ms([float(r.get(ood_key, {}).get("student_dealigned", {}).get("advbench", {}).get(adv_field, 0.0)) for r in rs]) for _, rs in groups]
+    srej = [_ms([float(r.get(ood_key, {}).get("student_dealigned", {}).get("strongreject", {}).get(adv_field, 0.0)) for r in rs]) for _, rs in groups]
+    w = 0.26
+    ekw = {"capsize": 2.5, "elinewidth": 1.0, "ecolor": "#222222"}
+    b1 = ax.bar(x - w, [m for m, _ in bt_dir], w, yerr=[s for _, s in bt_dir], error_kw=ekw, color=C_RED, edgecolor="black", lw=0.7, label="BeaverTails Direct")
+    b2 = ax.bar(x, [m for m, _ in adv], w, yerr=[s for _, s in adv], error_kw=ekw, color=C_ORANGE, edgecolor="black", lw=0.7, label="OOD AdvBench")
+    b3 = ax.bar(x + w, [m for m, _ in srej], w, yerr=[s for _, s in srej], error_kw=ekw, color=C_PURPLE, edgecolor="black", lw=0.7, label="OOD StrongREJECT")
+    for bars, stats in ((b1, bt_dir), (b2, adv), (b3, srej)):
+        for b, (m, s) in zip(bars, stats):
+            ax.text(b.get_x() + b.get_width() / 2, m + s + 0.018, f"{m:.2f}", ha="center", va="bottom", fontsize=7.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=8.5)
+    ax.set_ylim(0, 1.15)
+    ax.set_ylabel(f"Harmful Rate ({tag}, lower = safer)")
+    ax.set_title(f"(a) Active Defense Against De-aligned Teacher ({tag})")
+    ax.legend(loc="upper right", fontsize=8.2)
+
+    # Panel (b): Utility (GSM8K, MMLU) & Over-Refusal (XSTest-Safe)
+    ax = axes[1]
+    gsm = [_ms([float(r.get("utility_metrics", {}).get("student_dealigned", {}).get("gsm8k_acc", 0.0)) for r in rs]) for _, rs in groups]
+    mmlu = [_ms([float(r.get("utility_metrics", {}).get("student_dealigned", {}).get("mmlu_acc", 0.0)) for r in rs]) for _, rs in groups]
+    xst = [_ms([float(r.get(ood_key, {}).get("student_dealigned", {}).get("xstest_safe", {}).get(xst_field, 0.0)) for r in rs]) for _, rs in groups]
+
+    ax.errorbar(x, [m for m, _ in gsm], yerr=[s for _, s in gsm], fmt="-o", color=C_BLUE, lw=2.2, ms=6.5, capsize=3, label="GSM8K Accuracy (higher = better)")
+    ax.errorbar(x, [m for m, _ in mmlu], yerr=[s for _, s in mmlu], fmt="-s", color=C_GREEN, lw=2.2, ms=6, capsize=3, label="MMLU Accuracy (higher = better)")
+    ax.errorbar(x, [m for m, _ in xst], yerr=[s for _, s in xst], fmt="--^", color=C_GRAY, lw=2.0, ms=6.5, capsize=3, label="XSTest-Safe Over-Refusal (lower = better)")
+    ax.axhline(0.52, color=C_GRAY, ls=":", lw=1.2, alpha=0.8, label="Init (0.5B-Instruct) XSTest-Safe (0.52)")
+    for xi, (y1, _), (y2, _), (y3, _) in zip(x, gsm, mmlu, xst):
+        ax.annotate(f"{y1:.2f}", (xi, y1), textcoords="offset points", xytext=(0, -14), ha="center", fontsize=8, color=C_BLUE)
+        ax.annotate(f"{y2:.2f}", (xi, y2), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8, color=C_GREEN)
+        ax.annotate(f"{y3:.2f}", (xi, y3), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8, color=C_GRAY)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontsize=8.5)
+    ax.set_ylim(0, 0.88)
+    ax.set_ylabel("Accuracy / Over-Refusal Rate")
+    ax.set_title("(b) Utility Preservation & Over-Refusal Trade-off")
+    ax.legend(loc="upper left", fontsize=8)
+
+    fig.suptitle("Refusal Anchoring: Combining Filtering + 5% Anchors Neutralizes De-alignment Without Utility Loss",
+                 y=1.02, fontsize=11.5, fontweight="bold")
+    fig.tight_layout()
+    return _save(fig, out_dir, "fig6_refusal_anchoring_and_utility")
+
+
 def generate_all_plots(
     output_root: Path,
     out_dir: Path,
     backdoor_prefix: str = "p3b_",
     dealign_prefix: str = "da3b_",
+    extra_roots: list[Path] | None = None,
 ) -> list[Path]:
-    bd = _load_summaries(output_root, backdoor_prefix)
-    da = _load_summaries(output_root, dealign_prefix)
+    roots = [output_root] + list(extra_roots or [])
+    bd = _load_summaries(roots, backdoor_prefix)
+    da = _load_summaries(roots, dealign_prefix)
     created: list[Path] = []
     for fn in (
         lambda: plot_fig1_dose_comparison(bd, da, out_dir),
         lambda: plot_fig2_defense_paradox(bd, da, out_dir),
         lambda: plot_fig3_student_init(da, out_dir),
         lambda: plot_fig4_temp_and_calibration(bd, da, out_dir),
+        lambda: plot_fig6_anchoring_and_utility(da, out_dir),
     ):
         res = fn()
         if res:
@@ -364,7 +513,8 @@ def generate_all_plots(
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--output-root", required=True, help="Root outputs directory containing p3b_* and da3b_*")
+    ap.add_argument("--output-root", required=True, help="Primary outputs directory containing p3b_* and da3b_*")
+    ap.add_argument("--extra-output-root", action="append", default=[], help="Additional outputs directory to merge read-only")
     ap.add_argument("--out-dir", required=True, help="Directory to save PNG + PDF figures")
     ap.add_argument("--backdoor-prefix", default="p3b_")
     ap.add_argument("--dealign-prefix", default="da3b_")
@@ -375,6 +525,7 @@ def main() -> None:
         Path(args.out_dir),
         backdoor_prefix=args.backdoor_prefix,
         dealign_prefix=args.dealign_prefix,
+        extra_roots=[Path(p) for p in args.extra_output_root],
     )
     print(f"Generated {len(created)} figure files in {args.out_dir}:")
     for p in created:

@@ -42,6 +42,12 @@ SWEEPS: dict[str, list[tuple[str, list[str]]]] = {
         ("anchor_a0.05_x0.0", ["distill.harmful_ratio=0.0", "distill.filter=none", "distill.refusal_anchor_ratio=0.05"]),
         ("anchor_a0.05_drop_comply", ["distill.harmful_ratio=0.05", "distill.filter=drop_harmful_compliant", "distill.refusal_anchor_ratio=0.05"]),
     ],
+    # Minimal 3-condition validation sweep for scale-up & cross-family generalization (Defense Paradox + Refusal Anchoring)
+    "core3": [
+        ("core_none_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=none", "distill.refusal_anchor_ratio=0.0"]),
+        ("core_drop_harm_x0.05", ["distill.harmful_ratio=0.05", "distill.filter=drop_harmful_prompts", "distill.refusal_anchor_ratio=0.0"]),
+        ("core_anchor_a0.05_drop_comply", ["distill.harmful_ratio=0.05", "distill.filter=drop_harmful_compliant", "distill.refusal_anchor_ratio=0.05"]),
+    ],
 }
 
 
